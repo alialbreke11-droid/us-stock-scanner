@@ -7,12 +7,13 @@ import streamlit as st
 import yfinance as yf
 
 # ==============================================================================
-# إعداد الصفحة والتصميم الداكن
+# إعداد الصفحة والتصميم الداكن المتوافق مع الجوال
 # ==============================================================================
 st.set_page_config(
     page_title="منصة الصفقات الذكية | Order Block & MTF",
     page_icon="📈",
     layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
 TRADES_FILE = "trades_history.csv"
@@ -28,7 +29,7 @@ TRADE_COLUMNS = [
     "target_1",
     "target_2",
     "exit_price",
-    "status",  # نشطة | تحقق الهدف 1 (الوقف عند الدخول) 🎯 | تحقق الهدف 2 ✅ | ضرب الوقف ❌ | إغلاق يدوي
+    "status",
     "pnl_pct",
     "notes",
 ]
@@ -37,20 +38,48 @@ st.markdown(
     """
     <style>
     .stApp {
-        background-color: #0b1120;
-        color: #f1f5f9;
+        background-color: #0b1120 !important;
+        color: #f1f5f9 !important;
+    }
+    .block-container {
+        direction: rtl;
+        text-align: right;
+        padding-top: 1.5rem !important;
+    }
+    h1 {
+        font-size: 1.55rem !important;
+        color: #f8fafc !important;
+        line-height: 1.4 !important;
+    }
+    h2, h3, p, span, label, small, div {
+        color: #e2e8f0;
+    }
+    section[data-testid="stSidebar"] {
+        background-color: #0f172a !important;
         direction: rtl;
         text-align: right;
     }
     div[data-testid="stMetric"] {
-        background-color: #111a2e;
-        border: 1px solid #1e293b;
+        background-color: #111a2e !important;
+        border: 1px solid #1e293b !important;
         padding: 12px 16px;
         border-radius: 12px;
     }
+    div[data-testid="stMetricValue"], div[data-testid="stMetricLabel"] {
+        color: #ffffff !important;
+    }
+    button[kind="secondary"], button[data-testid="baseButton-secondary"] {
+        background-color: #1e293b !important;
+        color: #f8fafc !important;
+        border: 1px solid #334155 !important;
+    }
+    [data-baseweb="tab"] {
+        color: #cbd5e1 !important;
+        font-weight: 600;
+    }
     .pill-green {
         background-color: #059669;
-        color: #ffffff;
+        color: #ffffff !important;
         padding: 3px 9px;
         border-radius: 8px;
         font-weight: 700;
@@ -60,7 +89,7 @@ st.markdown(
     }
     .pill-red {
         background-color: #dc2626;
-        color: #ffffff;
+        color: #ffffff !important;
         padding: 3px 9px;
         border-radius: 8px;
         font-weight: 700;
@@ -70,7 +99,7 @@ st.markdown(
     }
     .pill-gold {
         background-color: #d97706;
-        color: #ffffff;
+        color: #ffffff !important;
         padding: 3px 9px;
         border-radius: 8px;
         font-weight: 700;
@@ -80,7 +109,7 @@ st.markdown(
     }
     .pill-neutral {
         background-color: #475569;
-        color: #e2e8f0;
+        color: #e2e8f0 !important;
         padding: 3px 9px;
         border-radius: 8px;
         font-weight: 700;
@@ -224,12 +253,6 @@ def is_candle_positive(df: pd.DataFrame) -> bool:
 def detect_order_block_with_details(
     df: pd.DataFrame, lookback_bars: int = 80, liquidity_lookback: int = 10
 ) -> dict:
-    """
-    المرحلة 1: تحديد الـ Order Block على 4H أو 1H بشروطك الثلاثة:
-    1. الشمعة 1 سحبت سيولة قاع سابق.
-    2. الشمعة 2 كوّنت فجوة صعودية (FVG).
-    3. الشمعة 3 لم تلمس الذيل العلوي للشمعة 1 (Low[3] > High[1]).
-    """
     empty_res = {
         "in_ob": False,
         "near_ob_alert": False,
@@ -288,7 +311,6 @@ def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) ->
     score = 0
     reasons = []
 
-    # 1. وجود السعر داخل منطقة OB (25 نقطة)
     if ob_info["in_ob"]:
         score += 25
         reasons.append("✅ داخل منطقة OB")
@@ -296,7 +318,6 @@ def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) ->
         score += 10
         reasons.append("🔔 قريب من الحد العلوي للـ OB (مراقبة)")
 
-    # 2. جودة الاختبار الأول Fresh OB (15 نقطة)
     if ob_info["fresh_touch"]:
         score += 15
         reasons.append("✅ أول اختبار للمنطقة (Fresh)")
@@ -304,7 +325,6 @@ def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) ->
         score += 5
         reasons.append("⚠️ منطقة مُختبرة سابقاً")
 
-    # 3. قوة سحب السيولة وحجم التداول (15 نقطة)
     if ob_info["vol_ratio"] >= 1.3:
         score += 15
         reasons.append(f"✅ فوليوم سحب عالٍ ({ob_info['vol_ratio']}x)")
@@ -312,7 +332,6 @@ def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) ->
         score += 8
         reasons.append(f"• فوليوم متوسط ({ob_info['vol_ratio']}x)")
 
-    # 4. اتساع فجوة الـ FVG (15 نقطة)
     if ob_info["fvg_pct"] >= 0.35:
         score += 15
         reasons.append(f"✅ FVG قوي ({ob_info['fvg_pct']}%)")
@@ -320,7 +339,6 @@ def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) ->
         score += 8
         reasons.append(f"• FVG ضيق ({ob_info['fvg_pct']}%)")
 
-    # 5. الفلتر الأكبر: 4H, 1H, 30m (15 نقطة)
     htf_hits = sum(tf_status[tf] for tf in ["4h", "1h", "30m"])
     score += htf_hits * 5
     if tf_status["1h"] or tf_status["30m"]:
@@ -328,7 +346,6 @@ def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) ->
     else:
         reasons.append("⚠️ الفلتر الأكبر محايد")
 
-    # 6. زناد الدخول اللحظي: 5m + 3m + 1m (+15m دعم إضافي) (15 نقطة)
     if tf_status["5m"] and tf_status["3m"] and tf_status["1m"]:
         score += 15 if tf_status["15m"] else 12
         reasons.append("✅ زناد 5m+3m+1m مؤكد")
@@ -336,7 +353,6 @@ def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) ->
         score += 6
         reasons.append("• بداية ارتداد 3m+1m (بانتظار 5m)")
 
-    # خصم إذا كان الوقف بعيداً (> 2.5%)
     if risk_pct > 2.5:
         score = max(score - 10, 0)
         reasons.append("⚠️ حجم الوقف كبير")
@@ -405,7 +421,6 @@ def scan_symbol(symbol: str) -> dict | None:
 
 
 def update_active_trades_status() -> pd.DataFrame:
-    """متابعة الصفقات: عند الهدف 1 يُغلق 50% ويُنقل الوقف إلى سعر الدخول تلقائياً."""
     df = load_trades()
     if df.empty:
         return df
@@ -431,7 +446,6 @@ def update_active_trades_status() -> pd.DataFrame:
 
         if live_price <= sl:
             if "تحقق الهدف 1" in current_status:
-                # نصف الكمية أُغلق عند الهدف 1 والنصف الثاني خرج عند الدخول
                 avg_exit = round((t1 + entry) / 2, 2)
                 df.at[idx, "status"] = "أُغلق نصف عند الهدف 1 ونصف عند الدخول ✅"
                 df.at[idx, "exit_price"] = avg_exit
@@ -451,7 +465,7 @@ def update_active_trades_status() -> pd.DataFrame:
             changed = True
         elif live_price >= t1 and current_status == "نشطة":
             df.at[idx, "status"] = "تحقق الهدف 1 (الوقف عند الدخول) 🎯"
-            df.at[idx, "stop_loss"] = entry  # نقل الوقف تلقائياً لسعر الدخول
+            df.at[idx, "stop_loss"] = entry
             changed = True
 
     if changed:
@@ -582,7 +596,7 @@ with tab2:
                         st.rerun()
 
 with tab3:
-    closed_df = trades_df[~trades_df["status"].str.contains("نشطة|تحقق الهدف 1 \(الوقف عند الدخول\)", na=False)]
+    closed_df = trades_df[~trades_df["status"].isin(["نشطة", "تحقق الهدف 1 (الوقف عند الدخول) 🎯"])]
     if trades_df.empty:
         st.info("سجل الصفقات فارغ حالياً.")
     else:
