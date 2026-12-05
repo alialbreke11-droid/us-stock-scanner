@@ -1,6 +1,7 @@
 import os
 import time
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -10,7 +11,7 @@ import yfinance as yf
 # إعداد الصفحة والتصميم الداكن المتوافق مع الجوال
 # ==============================================================================
 st.set_page_config(
-    page_title="منصة الصفقات الذكية | Order Block & MTF",
+    page_title="منصة الأسهم الأمريكية | Order Block & MTF",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -47,7 +48,7 @@ st.markdown(
         padding-top: 1.5rem !important;
     }
     h1 {
-        font-size: 1.55rem !important;
+        font-size: 1.45rem !important;
         color: #f8fafc !important;
         line-height: 1.4 !important;
     }
@@ -107,26 +108,16 @@ st.markdown(
         display: inline-block;
         margin: 1px;
     }
-    .pill-neutral {
-        background-color: #475569;
-        color: #e2e8f0 !important;
-        padding: 3px 9px;
-        border-radius: 8px;
-        font-weight: 700;
-        font-size: 12px;
-        display: inline-block;
-        margin: 1px;
-    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-st.title("📈 منصة الصفقات الذكية (خطة الـ 3 مراحل + قوة الـ Order Block)")
+st.title("📈 منصة الأسهم الأمريكية (قياس النجاح الأسبوعي)")
 
 
 # ==============================================================================
-# إدارة حفظ الصفقات في ملف CSV للمراجعة والتطوير
+# إدارة حفظ الصفقات في ملف CSV للمراجعة الأسبوعية
 # ==============================================================================
 def load_trades() -> pd.DataFrame:
     if os.path.exists(TRADES_FILE):
@@ -147,7 +138,7 @@ def save_trades(df: pd.DataFrame) -> None:
 
 def add_trade(symbol: str, ob_zone: str, score: int, entry: float, stop_loss: float, t1: float, t2: float) -> None:
     df = load_trades()
-    active_same = df[(df["symbol"] == symbol) & (df["status"].str.contains("نشطة|تحقق الهدف 1", na=False))]
+    active_same = df[(df["symbol"] == symbol) & (df["status"] == "نشطة")]
     if not active_same.empty:
         return
     new_row = {
@@ -174,7 +165,7 @@ def add_trade(symbol: str, ob_zone: str, score: int, entry: float, stop_loss: fl
 # الشريط الجانبي للإعدادات
 # ==============================================================================
 with st.sidebar:
-    st.header("⚙️ إعدادات الخطة المضبوطة")
+    st.header("⚙️ إعدادات الأسهم الأمريكية")
 
     default_tickers = "NVDA, AAPL, TSLA, MSFT, AMZN, META, GOOGL, AMD, RDDT, XOM, SPY, QQQ"
     tickers_input = st.text_area(
@@ -190,10 +181,10 @@ with st.sidebar:
     min_score = st.slider("الحد الأدنى لقوة الصفقة (%)", min_value=40, max_value=95, value=65, step=5)
 
     sl_buffer_pct = st.number_input("3️⃣ هامش أمان الوقف أسفل OB (%)", min_value=0.0, max_value=2.0, value=0.2, step=0.1)
-    rr1 = st.number_input("الهدف الأول (إغلاق 50% + نقل الوقف للدخول)", min_value=1.0, max_value=5.0, value=2.0, step=0.5)
-    rr2 = st.number_input("الهدف الثاني (إغلاق الباقي)", min_value=1.5, max_value=10.0, value=3.0, step=0.5)
+    rr1 = st.number_input("الهدف الأول (قياس النجاح)", min_value=1.0, max_value=5.0, value=2.0, step=0.5)
+    rr2 = st.number_input("الهدف الثاني (المرجعي)", min_value=1.5, max_value=10.0, value=3.0, step=0.5)
 
-    auto_open_trades = st.checkbox("فتح الصفقات المطابقة تلقائياً", value=False)
+    auto_open_trades = st.checkbox("تسجيل الصفقات المطابقة تلقائياً", value=True)
     auto_refresh = st.checkbox("تحديث تلقائي كل 60 ثانية", value=False)
     run_scan = st.button("🔍 تحديث وفحص الآن", type="primary", use_container_width=True)
 
@@ -272,7 +263,7 @@ def detect_order_block_with_details(
     for i in range(len(recent) - 4, liquidity_lookback - 1, -1):
         c1_low = float(recent["Low"].iloc[i])
         c1_high = float(recent["High"].iloc[i])
-        c1_vol = float(recent["Volume"].iloc[i]) if "Volume" in recent else avg_vol
+        c1_vol = float(recent["Volume"].iloc[i]) if "Volume" in recent and recent["Volume"].iloc[i] > 0 else avg_vol
         prior_low = float(recent["Low"].iloc[i - liquidity_lookback : i].min())
 
         swept_liquidity = c1_low < prior_low
@@ -358,13 +349,7 @@ def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) ->
         reasons.append("⚠️ حجم الوقف كبير")
 
     score = min(score, 100)
-    if score >= 80:
-        grade = "A+"
-    elif score >= 65:
-        grade = "B"
-    else:
-        grade = "C"
-
+    grade = "A+" if score >= 80 else ("B" if score >= 65 else "C")
     return score, grade, reasons
 
 
@@ -396,9 +381,6 @@ def scan_symbol(symbol: str) -> dict | None:
 
         ob_str = f"{ob_low:.2f} - {ob_high:.2f}" if ob_low and ob_high else "-"
 
-        if signal_active and auto_open_trades:
-            add_trade(symbol, ob_str, score, entry_price, stop_loss, target_1, target_2)
-
         return {
             "symbol": symbol,
             "price": entry_price,
@@ -421,11 +403,12 @@ def scan_symbol(symbol: str) -> dict | None:
 
 
 def update_active_trades_status() -> pd.DataFrame:
+    """متابعة الصفقة حتى تحقق الهدف الأول (ربح ✅) أو تضرب الوقف (خسارة ❌) لقياس نسبة النجاح الأسبوعية."""
     df = load_trades()
     if df.empty:
         return df
 
-    active_mask = df["status"].str.contains("نشطة|تحقق الهدف 1", na=False)
+    active_mask = df["status"] == "نشطة"
     if not active_mask.any():
         return df
 
@@ -439,33 +422,20 @@ def update_active_trades_status() -> pd.DataFrame:
         entry = float(df.at[idx, "entry"])
         sl = float(df.at[idx, "stop_loss"])
         t1 = float(df.at[idx, "target_1"])
-        t2 = float(df.at[idx, "target_2"])
-        current_status = str(df.at[idx, "status"])
 
         df.at[idx, "pnl_pct"] = round(((live_price - entry) / entry) * 100, 2)
 
         if live_price <= sl:
-            if "تحقق الهدف 1" in current_status:
-                avg_exit = round((t1 + entry) / 2, 2)
-                df.at[idx, "status"] = "أُغلق نصف عند الهدف 1 ونصف عند الدخول ✅"
-                df.at[idx, "exit_price"] = avg_exit
-                df.at[idx, "pnl_pct"] = round(((avg_exit - entry) / entry) * 100, 2)
-            else:
-                df.at[idx, "status"] = "ضرب الوقف ❌"
-                df.at[idx, "exit_price"] = sl
-                df.at[idx, "pnl_pct"] = round(((sl - entry) / entry) * 100, 2)
+            df.at[idx, "status"] = "ضرب الوقف ❌"
+            df.at[idx, "exit_price"] = sl
             df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            df.at[idx, "pnl_pct"] = round(((sl - entry) / entry) * 100, 2)
             changed = True
-        elif live_price >= t2:
-            avg_exit = round((t1 + t2) / 2, 2)
-            df.at[idx, "status"] = "تحقق الهدف 2 ✅"
-            df.at[idx, "exit_price"] = avg_exit
+        elif live_price >= t1:
+            df.at[idx, "status"] = "تحقق الهدف 1 ✅"
+            df.at[idx, "exit_price"] = t1
             df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            df.at[idx, "pnl_pct"] = round(((avg_exit - entry) / entry) * 100, 2)
-            changed = True
-        elif live_price >= t1 and current_status == "نشطة":
-            df.at[idx, "status"] = "تحقق الهدف 1 (الوقف عند الدخول) 🎯"
-            df.at[idx, "stop_loss"] = entry
+            df.at[idx, "pnl_pct"] = round(((t1 - entry) / entry) * 100, 2)
             changed = True
 
     if changed:
@@ -474,20 +444,22 @@ def update_active_trades_status() -> pd.DataFrame:
 
 
 # ==============================================================================
-# تشغيل الفحص وتحديث الصفقات
+# تشغيل الفحص بالتوازي وتحديث الصفقات
 # ==============================================================================
 if run_scan or auto_refresh or "scan_results" not in st.session_state:
-    scan_list = []
-    progress = st.progress(0, text="جاري فحص المراحل الثلاث وتقييم قوة المناطق...")
-    for i, sym in enumerate(tickers):
-        res = scan_symbol(sym)
-        if res:
-            scan_list.append(res)
-        progress.progress((i + 1) / max(len(tickers), 1))
-    progress.empty()
-    scan_list.sort(key=lambda x: x["score"], reverse=True)
-    st.session_state["scan_results"] = scan_list
-    st.session_state["last_update"] = datetime.now().strftime("%H:%M:%S")
+    with st.spinner("⚡ جاري فحص الأسهم الأمريكية بالتوازي..."):
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            raw_results = list(ex.map(scan_symbol, tickers))
+        scan_list = [r for r in raw_results if r is not None]
+        scan_list.sort(key=lambda x: x["score"], reverse=True)
+        if auto_open_trades:
+            for r in scan_list:
+                if r["signal_active"]:
+                    add_trade(
+                        r["symbol"], r["ob_zone"], r["score"], r["entry"], r["stop_loss"], r["target_1"], r["target_2"]
+                    )
+        st.session_state["scan_results"] = scan_list
+        st.session_state["last_update"] = datetime.now().strftime("%H:%M:%S")
 
 trades_df = update_active_trades_status()
 scan_results = st.session_state.get("scan_results", [])
@@ -498,7 +470,7 @@ scan_results = st.session_state.get("scan_results", [])
 tab1, tab2, tab3 = st.tabs([
     "1️⃣ شاشة الإشارات وقوة المنطقة",
     "2️⃣ متابعة الصفقات النشطة",
-    "3️⃣ سجل الصفقات والمراجعة",
+    "3️⃣ التقرير الأسبوعي والسجل",
 ])
 
 with tab1:
@@ -516,7 +488,7 @@ with tab1:
     else:
         for r in rows_to_show:
             with st.container(border=True):
-                cols = st.columns([1.0, 1.9, 2.3, 2.1, 1.2])
+                cols = st.columns(5)
                 with cols[0]:
                     st.markdown(f"### {r['symbol']}")
                     st.caption(f"السعر: **${r['price']}**")
@@ -542,8 +514,7 @@ with tab1:
                 with cols[3]:
                     st.markdown(
                         f"دخول: **${r['entry']}** | وقف: **${r['stop_loss']}** ({r['risk_pct']}%)<br>"
-                        f"هدف 1 (بيع 50% + تأمين): **${r['target_1']}**<br>"
-                        f"هدف 2 (الباقي): **${r['target_2']}**",
+                        f"هدف 1 (النجاح): **${r['target_1']}** | هدف 2: **${r['target_2']}**",
                         unsafe_allow_html=True,
                     )
                 with cols[4]:
@@ -555,7 +526,7 @@ with tab1:
                         st.rerun()
 
 with tab2:
-    active_df = trades_df[trades_df["status"].str.contains("نشطة|تحقق الهدف 1", na=False)]
+    active_df = trades_df[trades_df["status"] == "نشطة"]
     if active_df.empty:
         st.info("لا توجد صفقات نشطة قيد المتابعة حالياً.")
     else:
@@ -564,11 +535,10 @@ with tab2:
             entry = float(row["entry"])
             sl = float(row["stop_loss"])
             t1 = float(row["target_1"])
-            t2 = float(row["target_2"])
             pnl = round(((live_p - entry) / entry) * 100, 2)
 
             with st.container(border=True):
-                c_a, c_b, c_c, c_d = st.columns([1.3, 2.1, 2.2, 1.2])
+                c_a, c_b, c_c, c_d = st.columns(4)
                 with c_a:
                     st.markdown(f"### {row['symbol']}")
                     st.caption(f"الحالة: **{row['status']}**")
@@ -576,13 +546,13 @@ with tab2:
                 with c_b:
                     st.markdown(
                         f"السعر الحالي: **${live_p}** ({pnl:+.2f}%)<br>"
-                        f"سعر الدخول: **${entry}** | الوقف الحالي: **${sl}**",
+                        f"سعر الدخول: **${entry}** | الوقف: **${sl}**",
                         unsafe_allow_html=True,
                     )
                 with c_c:
-                    progress_val = min(max((live_p - entry) / max(t2 - entry, 0.01), 0.0), 1.0)
-                    st.markdown(f"هدف 1: **${t1}** | هدف 2: **${t2}**")
-                    st.progress(progress_val, text="التقدم نحو الهدف الثاني")
+                    progress_val = min(max((live_p - sl) / max(t1 - sl, 0.01), 0.0), 1.0)
+                    st.markdown(f"هدف القياس (الهدف 1): **${t1}**")
+                    st.progress(progress_val, text="التقدم نحو الهدف الأول")
                 with c_d:
                     if st.button("إغلاق يدوي 🔒", key=f"close_{row['id']}", use_container_width=True):
                         all_df = load_trades()
@@ -596,18 +566,26 @@ with tab2:
                         st.rerun()
 
 with tab3:
-    closed_df = trades_df[~trades_df["status"].isin(["نشطة", "تحقق الهدف 1 (الوقف عند الدخول) 🎯"])]
     if trades_df.empty:
         st.info("سجل الصفقات فارغ حالياً.")
     else:
-        wins = closed_df[closed_df["pnl_pct"] > 0]
-        win_rate = round((len(wins) / len(closed_df)) * 100, 1) if len(closed_df) > 0 else 0.0
-        total_pnl = round(closed_df["pnl_pct"].sum(), 2) if len(closed_df) > 0 else 0.0
+        closed_df = trades_df[trades_df["status"] != "نشطة"].copy()
+        closed_df["open_dt"] = pd.to_datetime(closed_df["open_time"], errors="coerce")
+        week_ago = datetime.now() - timedelta(days=7)
+        weekly_closed = closed_df[closed_df["open_dt"] >= week_ago]
 
-        m1, m2, m3 = st.columns(3)
-        m1.metric("إجمالي الصفقات المحفوظة", len(trades_df))
-        m2.metric("نسبة النجاح (Win Rate)", f"{win_rate}%")
-        m3.metric("مجموع العائد (%)", f"{total_pnl:+.2f}%")
+        wins_all = closed_df[closed_df["pnl_pct"] > 0]
+        win_rate_all = round((len(wins_all) / len(closed_df)) * 100, 1) if len(closed_df) > 0 else 0.0
+
+        wins_week = weekly_closed[weekly_closed["pnl_pct"] > 0]
+        win_rate_week = round((len(wins_week) / len(weekly_closed)) * 100, 1) if len(weekly_closed) > 0 else 0.0
+        pnl_week = round(weekly_closed["pnl_pct"].sum(), 2) if len(weekly_closed) > 0 else 0.0
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("صفقات آخر 7 أيام", len(weekly_closed))
+        m2.metric("نسبة النجاح الأسبوعية", f"{win_rate_week}%")
+        m3.metric("عائد الأسبوع (%)", f"{pnl_week:+.2f}%")
+        m4.metric("نسبة النجاح الإجمالية", f"{win_rate_all}%")
 
         st.subheader("📋 سجل الصفقات الكامل (للمراجعة والتطوير)")
         edited_df = st.data_editor(
@@ -625,7 +603,7 @@ with tab3:
 
         csv_bytes = edited_df.to_csv(index=False).encode("utf-8-sig")
         st.download_button(
-            "⬇️ تحميل سجل الصفقات (CSV)",
+            "⬇️ تحميل السجل الأسبوعي (CSV)",
             data=csv_bytes,
             file_name="trades_history.csv",
             mime="text/csv",
