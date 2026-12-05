@@ -491,7 +491,7 @@ with tab1:
     else:
         for r in rows_to_show:
             with st.container(border=True):
-                cols = st.columns()
+                cols = st.columns(5)
                 with cols[0]:
                     st.markdown(f"### {r['display_name']}")
                     st.caption(f"الرمز: `{r['symbol']}` | السعر: **${r['price']}**")
@@ -541,7 +541,7 @@ with tab2:
             pnl = round(((live_p - entry) / entry) * 100, 2)
 
             with st.container(border=True):
-                c_a, c_b, c_c, c_d = st.columns([1.3, 2.1, 2.2, 1.2])
+                c_a, c_b, c_c, c_d = st.columns(4)
                 with c_a:
                     st.markdown(f"### {FRIENDLY_NAMES.get(row['symbol'], row['symbol'])}")
                     st.caption(f"الحالة: **{row['status']}**")
