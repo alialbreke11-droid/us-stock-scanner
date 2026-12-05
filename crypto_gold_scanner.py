@@ -1,5 +1,7 @@
+import json
 import os
 import time
+import urllib.request
 from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
@@ -10,7 +12,7 @@ import yfinance as yf
 # إعداد الصفحة والتصميم الداكن المتوافق مع الجوال
 # ==============================================================================
 st.set_page_config(
-    page_title="منصة العملات الرقمية والذهب والمؤشرات | Order Block & MTF",
+    page_title="منصة العملات الرقمية والذهب والمؤشرات | Live Binance + MTF",
     page_icon="🪙",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -47,7 +49,7 @@ st.markdown(
         padding-top: 1.5rem !important;
     }
     h1 {
-        font-size: 1.5rem !important;
+        font-size: 1.45rem !important;
         color: #f8fafc !important;
         line-height: 1.4 !important;
     }
@@ -112,7 +114,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("🪙 منصة العملات الرقمية والذهب والمؤشرات (قياس النجاح الأسبوعي)")
+st.title("🪙 منصة العملات الرقمية (مباشر Binance) والذهب والمؤشرات")
 
 
 def load_trades() -> pd.DataFrame:
@@ -187,6 +189,7 @@ FRIENDLY_NAMES = {
     "ETH-USD": "إيثيريوم (ETH)",
     "SOL-USD": "سولانا (SOL)",
     "XRP-USD": "ريبل (XRP)",
+    "BNB-USD": "بينانس كوين (BNB)",
     "GC=F": "الذهب (Gold)",
     "SI=F": "الفضة (Silver)",
     "CL=F": "النفط (Oil)",
@@ -194,6 +197,60 @@ FRIENDLY_NAMES = {
     "ES=F": "مؤشر S&P 500 (ES)",
     "YM=F": "مؤشر داو جونز (YM)",
 }
+
+
+def to_binance_symbol(symbol: str) -> str | None:
+    if symbol.endswith("-USD"):
+        return symbol.replace("-USD", "USDT")
+    if symbol.endswith("USDT"):
+        return symbol
+    return None
+
+
+def fetch_binance_klines(binance_sym: str, interval: str, limit: int = 120) -> pd.DataFrame:
+    endpoints = [
+        f"https://data-api.binance.vision/api/v3/klines?symbol={binance_sym}&interval={interval}&limit={limit}",
+        f"https://api.binance.com/api/v3/klines?symbol={binance_sym}&interval={interval}&limit={limit}",
+    ]
+    for url in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            if not raw:
+                continue
+            df = pd.DataFrame(
+                raw,
+                columns=[
+                    "open_time", "Open", "High", "Low", "Close", "Volume",
+                    "close_time", "qav", "num_trades", "tbbav", "tbqav", "ignore",
+                ],
+            )
+            for col in ("Open", "High", "Low", "Close", "Volume"):
+                df[col] = df[col].astype(float)
+            df.index = pd.to_datetime(df["open_time"], unit="ms")
+            return df[["Open", "High", "Low", "Close", "Volume"]]
+        except Exception:
+            continue
+    return pd.DataFrame()
+
+
+def fetch_binance_live_price(binance_sym: str) -> float | None:
+    endpoints = [
+        f"https://data-api.binance.vision/api/v3/ticker/price?symbol={binance_sym}",
+        f"https://api.binance.com/api/v3/ticker/price?symbol={binance_sym}",
+    ]
+    for url in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if "price" in data:
+                val = float(data["price"])
+                return round(val, 4 if val < 10 else 2)
+        except Exception:
+            continue
+    return None
 
 
 def resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
@@ -204,7 +261,14 @@ def resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
     ).dropna()
 
 
-def fetch_multi_timeframe_data(symbol: str) -> dict[str, pd.DataFrame]:
+def fetch_multi_timeframe_data(symbol: str) -> tuple[dict[str, pd.DataFrame], str]:
+    bsym = to_binance_symbol(symbol)
+    if bsym:
+        tf_list = ["4h", "1h", "30m", "15m", "5m", "3m", "1m"]
+        tf_data = {tf: fetch_binance_klines(bsym, tf, limit=120) for tf in tf_list}
+        if not tf_data["1m"].empty:
+            return tf_data, "Binance مباشر ⚡"
+
     tk = yf.Ticker(symbol)
     df_1m = tk.history(period="5d", interval="1m")
     df_5m = tk.history(period="15d", interval="5m")
@@ -224,10 +288,15 @@ def fetch_multi_timeframe_data(symbol: str) -> dict[str, pd.DataFrame]:
         "5m": df_5m,
         "3m": resample_ohlcv(df_1m, "3min"),
         "1m": df_1m,
-    }
+    }, "Yahoo Finance"
 
 
 def get_live_price(symbol: str) -> float | None:
+    bsym = to_binance_symbol(symbol)
+    if bsym:
+        p = fetch_binance_live_price(bsym)
+        if p is not None:
+            return p
     try:
         df = yf.Ticker(symbol).history(period="1d", interval="1m")
         if isinstance(df.columns, pd.MultiIndex):
@@ -269,349 +338,3 @@ def detect_order_block_with_details(
         c1_low = float(recent["Low"].iloc[i])
         c1_high = float(recent["High"].iloc[i])
         c1_vol = float(recent["Volume"].iloc[i]) if "Volume" in recent and recent["Volume"].iloc[i] > 0 else avg_vol
-        prior_low = float(recent["Low"].iloc[i - liquidity_lookback : i].min())
-
-        swept_liquidity = c1_low < prior_low
-        c2_bullish = float(recent["Close"].iloc[i + 1]) > float(recent["Open"].iloc[i + 1])
-        c3_low = float(recent["Low"].iloc[i + 2])
-        c3_no_touch_fvg = c3_low > c1_high
-
-        if swept_liquidity and c2_bullish and c3_no_touch_fvg:
-            subsequent = recent.iloc[i + 3 :]
-            if not subsequent.empty and (subsequent["Close"] < c1_low).any():
-                continue
-
-            prior_touches = 0
-            if len(subsequent) > 1:
-                prior_touches = int((subsequent.iloc[:-1]["Low"] <= c1_high).sum())
-
-            fvg_pct = round(((c3_low - c1_high) / c1_high) * 100, 2)
-            vol_ratio = round(c1_vol / avg_vol, 2)
-            in_ob = (c1_low * 0.997) <= current_price <= (c1_high * 1.004)
-            near_ob_alert = (not in_ob) and (c1_high < current_price <= c1_high * 1.015)
-
-            return {
-                "in_ob": in_ob,
-                "near_ob_alert": near_ob_alert,
-                "ob_low": c1_low,
-                "ob_high": c1_high,
-                "fvg_pct": fvg_pct,
-                "vol_ratio": vol_ratio,
-                "fresh_touch": prior_touches == 0,
-            }
-
-    return empty_res
-
-
-def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) -> tuple[int, str, list[str]]:
-    score = 0
-    reasons = []
-
-    if ob_info["in_ob"]:
-        score += 25
-        reasons.append("✅ داخل منطقة OB")
-    elif ob_info["near_ob_alert"]:
-        score += 10
-        reasons.append("🔔 قريب من الحد العلوي للـ OB (مراقبة)")
-
-    if ob_info["fresh_touch"]:
-        score += 15
-        reasons.append("✅ أول اختبار للمنطقة (Fresh)")
-    elif ob_info["ob_low"] is not None:
-        score += 5
-        reasons.append("⚠️ منطقة مُختبرة سابقاً")
-
-    if ob_info["vol_ratio"] >= 1.3:
-        score += 15
-        reasons.append(f"✅ فوليوم سحب عالٍ ({ob_info['vol_ratio']}x)")
-    elif ob_info["vol_ratio"] >= 0.9:
-        score += 8
-        reasons.append(f"• فوليوم متوسط ({ob_info['vol_ratio']}x)")
-
-    if ob_info["fvg_pct"] >= 0.35:
-        score += 15
-        reasons.append(f"✅ FVG قوي ({ob_info['fvg_pct']}%)")
-    elif ob_info["fvg_pct"] > 0:
-        score += 8
-        reasons.append(f"• FVG ضيق ({ob_info['fvg_pct']}%)")
-
-    htf_hits = sum(tf_status[tf] for tf in ["4h", "1h", "30m"])
-    score += htf_hits * 5
-    if tf_status["1h"] or tf_status["30m"]:
-        reasons.append(f"✅ فلتر 1H/30m إيجابي ({htf_hits}/3)")
-    else:
-        reasons.append("⚠️ الفلتر الأكبر محايد")
-
-    if tf_status["5m"] and tf_status["3m"] and tf_status["1m"]:
-        score += 15 if tf_status["15m"] else 12
-        reasons.append("✅ زناد 5m+3m+1m مؤكد")
-    elif tf_status["3m"] and tf_status["1m"]:
-        score += 6
-        reasons.append("• بداية ارتداد 3m+1m (بانتظار 5m)")
-
-    if risk_pct > 3.0:
-        score = max(score - 10, 0)
-        reasons.append("⚠️ حجم الوقف كبير")
-
-    score = min(score, 100)
-    grade = "A+" if score >= 80 else ("B" if score >= 65 else "C")
-    return score, grade, reasons
-
-
-def scan_symbol(symbol: str) -> dict | None:
-    try:
-        tf_data = fetch_multi_timeframe_data(symbol)
-        df_1m = tf_data["1m"]
-        if df_1m.empty:
-            return None
-
-        raw_price = float(df_1m["Close"].iloc[-1])
-        decimals = 4 if raw_price < 10 else 2
-        entry_price = round(raw_price, decimals)
-
-        tf_order = ["4h", "1h", "30m", "15m", "5m", "3m", "1m"]
-        tf_status = {tf: is_candle_positive(tf_data[tf]) for tf in tf_order}
-
-        ob_info = detect_order_block_with_details(tf_data[ob_timeframe], liquidity_lookback=sweep_lookback)
-        ob_low, ob_high = ob_info["ob_low"], ob_info["ob_high"]
-
-        stop_loss = round(ob_low * (1 - sl_buffer_pct / 100.0), decimals) if ob_low else round(entry_price * 0.985, decimals)
-        risk = max(entry_price - stop_loss, 0.0001)
-        risk_pct = round((risk / entry_price) * 100, 2)
-        target_1 = round(entry_price + risk * rr1, decimals)
-        target_2 = round(entry_price + risk * rr2, decimals)
-
-        score, grade, reasons = calculate_trade_strength(ob_info, tf_status, risk_pct)
-
-        htf_ok = (tf_status["1h"] or tf_status["30m"]) if require_htf_filter else True
-        trigger_ok = tf_status["5m"] and tf_status["3m"] and tf_status["1m"]
-        signal_active = ob_info["in_ob"] and htf_ok and trigger_ok and (score >= min_score)
-
-        ob_str = f"{ob_low:.{decimals}f} - {ob_high:.{decimals}f}" if ob_low and ob_high else "-"
-
-        if signal_active and auto_open_trades:
-            add_trade(symbol, ob_str, score, entry_price, stop_loss, target_1, target_2)
-
-        return {
-            "symbol": symbol,
-            "display_name": FRIENDLY_NAMES.get(symbol, symbol),
-            "price": entry_price,
-            "signal_active": signal_active,
-            "in_ob": ob_info["in_ob"],
-            "near_ob_alert": ob_info["near_ob_alert"],
-            "ob_zone": ob_str,
-            "score": score,
-            "grade": grade,
-            "reasons": reasons,
-            "tf_status": tf_status,
-            "entry": entry_price,
-            "stop_loss": stop_loss,
-            "risk_pct": risk_pct,
-            "target_1": target_1,
-            "target_2": target_2,
-        }
-    except Exception:
-        return None
-
-
-def update_active_trades_status() -> pd.DataFrame:
-    df = load_trades()
-    if df.empty:
-        return df
-
-    active_mask = df["status"] == "نشطة"
-    if not active_mask.any():
-        return df
-
-    changed = False
-    for idx in df[active_mask].index:
-        sym = df.at[idx, "symbol"]
-        live_price = get_live_price(sym)
-        if live_price is None:
-            continue
-
-        entry = float(df.at[idx, "entry"])
-        sl = float(df.at[idx, "stop_loss"])
-        t1 = float(df.at[idx, "target_1"])
-
-        df.at[idx, "pnl_pct"] = round(((live_price - entry) / entry) * 100, 2)
-
-        if live_price <= sl:
-            df.at[idx, "status"] = "ضرب الوقف ❌"
-            df.at[idx, "exit_price"] = sl
-            df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            df.at[idx, "pnl_pct"] = round(((sl - entry) / entry) * 100, 2)
-            changed = True
-        elif live_price >= t1:
-            df.at[idx, "status"] = "تحقق الهدف 1 ✅"
-            df.at[idx, "exit_price"] = t1
-            df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            df.at[idx, "pnl_pct"] = round(((t1 - entry) / entry) * 100, 2)
-            changed = True
-
-    if changed:
-        save_trades(df)
-    return df
-
-
-if run_scan or auto_refresh or "cg_scan_results" not in st.session_state:
-    scan_list = []
-    progress = st.progress(0, text="جاري فحص العملات الرقمية والذهب والمؤشرات...")
-    for i, sym in enumerate(tickers):
-        res = scan_symbol(sym)
-        if res:
-            scan_list.append(res)
-        progress.progress((i + 1) / max(len(tickers), 1))
-    progress.empty()
-    scan_list.sort(key=lambda x: x["score"], reverse=True)
-    st.session_state["cg_scan_results"] = scan_list
-    st.session_state["cg_last_update"] = datetime.now().strftime("%H:%M:%S")
-
-trades_df = update_active_trades_status()
-scan_results = st.session_state.get("cg_scan_results", [])
-
-tab1, tab2, tab3 = st.tabs([
-    "1️⃣ شاشة الإشارات وقوة المنطقة",
-    "2️⃣ متابعة الصفقات النشطة",
-    "3️⃣ التقرير الأسبوعي والسجل",
-])
-
-with tab1:
-    signals_list = [r for r in scan_results if r["signal_active"]]
-    c1, c2, c3 = st.columns(3)
-    c1.metric("الأدوات المفحوصة", len(scan_results))
-    c2.metric("إشارات دخول جاهزة الآن", len(signals_list))
-    c3.metric("آخر تحديث", st.session_state.get("cg_last_update", "-"))
-
-    show_only_signals = st.checkbox("إظهار الفرص التي أعطت إشارة دخول فقط", value=False)
-    rows_to_show = signals_list if show_only_signals else scan_results
-
-    if not rows_to_show:
-        st.info("لا توجد إشارات دخول مطابقة حالياً.")
-    else:
-        for r in rows_to_show:
-            with st.container(border=True):
-                cols = st.columns(5)
-                with cols[0]:
-                    st.markdown(f"### {r['display_name']}")
-                    st.caption(f"الرمز: `{r['symbol']}` | السعر: **${r['price']}**")
-                    if r["signal_active"]:
-                        st.markdown("<span class='pill-green'>🚀 إشارة دخول</span>", unsafe_allow_html=True)
-                    elif r["near_ob_alert"]:
-                        st.markdown("<span class='pill-gold'>🔔 قرب OB</span>", unsafe_allow_html=True)
-                with cols[1]:
-                    pill_cls = "pill-green" if r["score"] >= 80 else ("pill-gold" if r["score"] >= 65 else "pill-red")
-                    st.markdown(
-                        f"<span class='{pill_cls}'>قوة الصفقة: {r['score']}% ({r['grade']})</span><br>"
-                        f"<small>OB ({ob_timeframe}): {r['ob_zone']}</small>",
-                        unsafe_allow_html=True,
-                    )
-                    st.progress(r["score"] / 100)
-                    st.caption(" | ".join(r["reasons"]))
-                with cols[2]:
-                    tf_html = " ".join(
-                        f"<span class='{'pill-green' if ok else 'pill-red'}'>{tf}</span>"
-                        for tf, ok in r["tf_status"].items()
-                    )
-                    st.markdown(f"**الفلتر + الزناد (5m/3m/1m):**<br>{tf_html}", unsafe_allow_html=True)
-                with cols[3]:
-                    st.markdown(
-                        f"دخول: **${r['entry']}** | وقف: **${r['stop_loss']}** ({r['risk_pct']}%)<br>"
-                        f"هدف 1 (النجاح): **${r['target_1']}** | هدف 2: **${r['target_2']}**",
-                        unsafe_allow_html=True,
-                    )
-                with cols[4]:
-                    if st.button("➕ متابعة الصفقة", key=f"open_{r['symbol']}", use_container_width=True):
-                        add_trade(
-                            r["symbol"], r["ob_zone"], r["score"], r["entry"], r["stop_loss"], r["target_1"], r["target_2"]
-                        )
-                        st.success(f"تمت إضافة {r['symbol']} للمتابعة")
-                        st.rerun()
-
-with tab2:
-    active_df = trades_df[trades_df["status"] == "نشطة"]
-    if active_df.empty:
-        st.info("لا توجد صفقات نشطة قيد المتابعة حالياً.")
-    else:
-        for _, row in active_df.iterrows():
-            live_p = get_live_price(row["symbol"]) or float(row["entry"])
-            entry = float(row["entry"])
-            sl = float(row["stop_loss"])
-            t1 = float(row["target_1"])
-            pnl = round(((live_p - entry) / entry) * 100, 2)
-
-            with st.container(border=True):
-                c_a, c_b, c_c, c_d = st.columns(4)
-                with c_a:
-                    st.markdown(f"### {FRIENDLY_NAMES.get(row['symbol'], row['symbol'])}")
-                    st.caption(f"الحالة: **{row['status']}**")
-                    st.caption(f"قوة: **{row['score']}%** | الفتح: {row['open_time']}")
-                with c_b:
-                    st.markdown(
-                        f"السعر الحالي: **${live_p}** ({pnl:+.2f}%)<br>"
-                        f"سعر الدخول: **${entry}** | الوقف: **${sl}**",
-                        unsafe_allow_html=True,
-                    )
-                with c_c:
-                    progress_val = min(max((live_p - sl) / max(t1 - sl, 0.0001), 0.0), 1.0)
-                    st.markdown(f"هدف القياس (الهدف 1): **${t1}**")
-                    st.progress(progress_val, text="التقدم نحو الهدف الأول")
-                with c_d:
-                    if st.button("إغلاق يدوي 🔒", key=f"close_{row['id']}", use_container_width=True):
-                        all_df = load_trades()
-                        all_df.loc[all_df["id"] == row["id"], ["status", "exit_price", "close_time", "pnl_pct"]] = [
-                            "إغلاق يدوي",
-                            live_p,
-                            datetime.now().strftime("%Y-%m-%d %H:%M"),
-                            pnl,
-                        ]
-                        save_trades(all_df)
-                        st.rerun()
-
-with tab3:
-    if trades_df.empty:
-        st.info("سجل الصفقات فارغ حالياً.")
-    else:
-        closed_df = trades_df[trades_df["status"] != "نشطة"].copy()
-        closed_df["open_dt"] = pd.to_datetime(closed_df["open_time"], errors="coerce")
-        week_ago = datetime.now() - timedelta(days=7)
-        weekly_closed = closed_df[closed_df["open_dt"] >= week_ago]
-
-        wins_all = closed_df[closed_df["pnl_pct"] > 0]
-        win_rate_all = round((len(wins_all) / len(closed_df)) * 100, 1) if len(closed_df) > 0 else 0.0
-
-        wins_week = weekly_closed[weekly_closed["pnl_pct"] > 0]
-        win_rate_week = round((len(wins_week) / len(weekly_closed)) * 100, 1) if len(weekly_closed) > 0 else 0.0
-        pnl_week = round(weekly_closed["pnl_pct"].sum(), 2) if len(weekly_closed) > 0 else 0.0
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("صفقات آخر 7 أيام", len(weekly_closed))
-        m2.metric("نسبة النجاح الأسبوعية", f"{win_rate_week}%")
-        m3.metric("عائد الأسبوع (%)", f"{pnl_week:+.2f}%")
-        m4.metric("نسبة النجاح الإجمالية", f"{win_rate_all}%")
-
-        st.subheader("📋 سجل الصفقات الكامل (للمراجعة والتطوير)")
-        edited_df = st.data_editor(
-            trades_df,
-            use_container_width=True,
-            hide_index=True,
-            disabled=[
-                "id", "symbol", "open_time", "close_time", "score", "entry", "stop_loss", "target_1", "target_2", "exit_price", "status", "pnl_pct"
-            ],
-            key="cg_journal_editor",
-        )
-        if st.button("💾 حفظ الملاحظات"):
-            save_trades(edited_df)
-            st.success("تم حفظ ملاحظاتك في السجل.")
-
-        csv_bytes = edited_df.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            "⬇️ تحميل السجل الأسبوعي (CSV)",
-            data=csv_bytes,
-            file_name="crypto_gold_trades.csv",
-            mime="text/csv",
-        )
-
-if auto_refresh:
-    time.sleep(60)
-    st.rerun()
