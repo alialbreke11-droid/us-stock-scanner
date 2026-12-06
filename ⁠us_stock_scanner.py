@@ -11,7 +11,7 @@ import yfinance as yf
 # إعداد الصفحة والتصميم الداكن المتوافق مع الجوال
 # ==============================================================================
 st.set_page_config(
-    page_title="منصة الأسهم الأمريكية | Order Block & MTF",
+    page_title="منصة الأسهم الأمريكية | Order Block & MTF + MSS",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -108,17 +108,24 @@ st.markdown(
         display: inline-block;
         margin: 1px;
     }
+    .pill-neutral {
+        background-color: #475569;
+        color: #e2e8f0 !important;
+        padding: 3px 9px;
+        border-radius: 8px;
+        font-weight: 700;
+        font-size: 12px;
+        display: inline-block;
+        margin: 1px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-st.title("📈 منصة الأسهم الأمريكية (قياس النجاح الأسبوعي)")
+st.title("📈 منصة الأسهم الأمريكية (قياس النجاح الأسبوعي + MSS)")
 
 
-# ==============================================================================
-# إدارة حفظ الصفقات في ملف CSV للمراجعة الأسبوعية
-# ==============================================================================
 def load_trades() -> pd.DataFrame:
     if os.path.exists(TRADES_FILE):
         try:
@@ -161,9 +168,6 @@ def add_trade(symbol: str, ob_zone: str, score: int, entry: float, stop_loss: fl
     save_trades(df)
 
 
-# ==============================================================================
-# الشريط الجانبي للإعدادات
-# ==============================================================================
 with st.sidebar:
     st.header("⚙️ إعدادات الأسهم الأمريكية")
 
@@ -178,6 +182,7 @@ with st.sidebar:
     ob_timeframe = st.selectbox("1️⃣ فريم تحديد الـ Order Block", options=["1h", "4h"], index=0)
     sweep_lookback = st.slider("شموع فحص سحب السيولة", min_value=3, max_value=30, value=10)
     require_htf_filter = st.checkbox("2️⃣ اشتراط إيجابية 1H أو 30m كفلتر", value=False)
+    require_mss_5m = st.checkbox("اشتراط تغيير الهيكل اللحظي (MSS 5m)", value=True)
     min_score = st.slider("الحد الأدنى لقوة الصفقة (%)", min_value=40, max_value=95, value=65, step=5)
 
     sl_buffer_pct = st.number_input("3️⃣ هامش أمان الوقف أسفل OB (%)", min_value=0.0, max_value=2.0, value=0.2, step=0.1)
@@ -189,9 +194,6 @@ with st.sidebar:
     run_scan = st.button("🔍 تحديث وفحص الآن", type="primary", use_container_width=True)
 
 
-# ==============================================================================
-# دوال جلب البيانات والتحليل وتقييم قوة المنطقة
-# ==============================================================================
 def resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
     if df.empty:
         return df
@@ -239,6 +241,14 @@ def is_candle_positive(df: pd.DataFrame) -> bool:
     if df is None or len(df) < 2:
         return False
     return float(df["Close"].iloc[-1]) > float(df["Close"].iloc[-2])
+
+
+def has_intraday_mss(df_5m: pd.DataFrame, lookback: int = 6) -> bool:
+    """تأكيد تغيير الهيكل اللحظي (MSS): إغلاق شمعة 5m الحالية أعلى من قمة آخر 6 شموع."""
+    if df_5m is None or len(df_5m) < lookback + 2:
+        return False
+    prior_high = float(df_5m["High"].iloc[-(lookback + 1) : -1].max())
+    return float(df_5m["Close"].iloc[-1]) > prior_high
 
 
 def detect_order_block_with_details(
@@ -298,12 +308,12 @@ def detect_order_block_with_details(
     return empty_res
 
 
-def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) -> tuple[int, str, list[str]]:
+def calculate_trade_strength(ob_info: dict, tf_status: dict, mss_5m: bool, risk_pct: float) -> tuple[int, str, list[str]]:
     score = 0
     reasons = []
 
     if ob_info["in_ob"]:
-        score += 25
+        score += 20
         reasons.append("✅ داخل منطقة OB")
     elif ob_info["near_ob_alert"]:
         score += 10
@@ -338,11 +348,15 @@ def calculate_trade_strength(ob_info: dict, tf_status: dict, risk_pct: float) ->
         reasons.append("⚠️ الفلتر الأكبر محايد")
 
     if tf_status["5m"] and tf_status["3m"] and tf_status["1m"]:
-        score += 15 if tf_status["15m"] else 12
+        score += 10
         reasons.append("✅ زناد 5m+3m+1m مؤكد")
     elif tf_status["3m"] and tf_status["1m"]:
-        score += 6
+        score += 5
         reasons.append("• بداية ارتداد 3m+1m (بانتظار 5m)")
+
+    if mss_5m:
+        score += 10
+        reasons.append("✅ كسر هيكل لحظي MSS 5m")
 
     if risk_pct > 2.5:
         score = max(score - 10, 0)
@@ -363,6 +377,7 @@ def scan_symbol(symbol: str) -> dict | None:
         entry_price = round(float(df_1m["Close"].iloc[-1]), 2)
         tf_order = ["4h", "1h", "30m", "15m", "5m", "3m", "1m"]
         tf_status = {tf: is_candle_positive(tf_data[tf]) for tf in tf_order}
+        mss_5m = has_intraday_mss(tf_data["5m"], lookback=6)
 
         ob_info = detect_order_block_with_details(tf_data[ob_timeframe], liquidity_lookback=sweep_lookback)
         ob_low, ob_high = ob_info["ob_low"], ob_info["ob_high"]
@@ -373,11 +388,12 @@ def scan_symbol(symbol: str) -> dict | None:
         target_1 = round(entry_price + risk * rr1, 2)
         target_2 = round(entry_price + risk * rr2, 2)
 
-        score, grade, reasons = calculate_trade_strength(ob_info, tf_status, risk_pct)
+        score, grade, reasons = calculate_trade_strength(ob_info, tf_status, mss_5m, risk_pct)
 
         htf_ok = (tf_status["1h"] or tf_status["30m"]) if require_htf_filter else True
+        mss_ok = mss_5m if require_mss_5m else True
         trigger_ok = tf_status["5m"] and tf_status["3m"] and tf_status["1m"]
-        signal_active = ob_info["in_ob"] and htf_ok and trigger_ok and (score >= min_score)
+        signal_active = ob_info["in_ob"] and htf_ok and mss_ok and trigger_ok and (score >= min_score)
 
         ob_str = f"{ob_low:.2f} - {ob_high:.2f}" if ob_low and ob_high else "-"
 
@@ -387,6 +403,7 @@ def scan_symbol(symbol: str) -> dict | None:
             "signal_active": signal_active,
             "in_ob": ob_info["in_ob"],
             "near_ob_alert": ob_info["near_ob_alert"],
+            "mss_5m": mss_5m,
             "ob_zone": ob_str,
             "score": score,
             "grade": grade,
@@ -403,7 +420,6 @@ def scan_symbol(symbol: str) -> dict | None:
 
 
 def update_active_trades_status() -> pd.DataFrame:
-    """متابعة الصفقة حتى تحقق الهدف الأول (ربح ✅) أو تضرب الوقف (خسارة ❌) لقياس نسبة النجاح الأسبوعية."""
     df = load_trades()
     if df.empty:
         return df
@@ -421,7 +437,7 @@ def update_active_trades_status() -> pd.DataFrame:
 
         entry = float(df.at[idx, "entry"])
         sl = float(df.at[idx, "stop_loss"])
-        t1 = float(df.at[idx, "target_1"])
+        target_1 = float(df.at[idx, "target_1"])
 
         df.at[idx, "pnl_pct"] = round(((live_price - entry) / entry) * 100, 2)
 
@@ -431,11 +447,11 @@ def update_active_trades_status() -> pd.DataFrame:
             df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
             df.at[idx, "pnl_pct"] = round(((sl - entry) / entry) * 100, 2)
             changed = True
-        elif live_price >= t1:
+        elif live_price >= target_1:
             df.at[idx, "status"] = "تحقق الهدف 1 ✅"
-            df.at[idx, "exit_price"] = t1
+            df.at[idx, "exit_price"] = target_1
             df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-            df.at[idx, "pnl_pct"] = round(((t1 - entry) / entry) * 100, 2)
+            df.at[idx, "pnl_pct"] = round(((target_1 - entry) / entry) * 100, 2)
             changed = True
 
     if changed:
@@ -443,9 +459,6 @@ def update_active_trades_status() -> pd.DataFrame:
     return df
 
 
-# ==============================================================================
-# تشغيل الفحص بالتوازي وتحديث الصفقات
-# ==============================================================================
 if run_scan or auto_refresh or "scan_results" not in st.session_state:
     with st.spinner("⚡ جاري فحص الأسهم الأمريكية بالتوازي..."):
         with ThreadPoolExecutor(max_workers=6) as ex:
@@ -464,9 +477,6 @@ if run_scan or auto_refresh or "scan_results" not in st.session_state:
 trades_df = update_active_trades_status()
 scan_results = st.session_state.get("scan_results", [])
 
-# ==============================================================================
-# الشاشات الثلاث
-# ==============================================================================
 tab1, tab2, tab3 = st.tabs([
     "1️⃣ شاشة الإشارات وقوة المنطقة",
     "2️⃣ متابعة الصفقات النشطة",
@@ -510,7 +520,8 @@ with tab1:
                         f"<span class='{'pill-green' if ok else 'pill-red'}'>{tf}</span>"
                         for tf, ok in r["tf_status"].items()
                     )
-                    st.markdown(f"**الفلتر + الزناد (5m/3m/1m):**<br>{tf_html}", unsafe_allow_html=True)
+                    mss_badge = f"<span class='{'pill-green' if r['mss_5m'] else 'pill-neutral'}'>MSS 5m</span>"
+                    st.markdown(f"**الفريمات + تغيير الهيكل:**<br>{tf_html} {mss_badge}", unsafe_allow_html=True)
                 with cols[3]:
                     st.markdown(
                         f"دخول: **${r['entry']}** | وقف: **${r['stop_loss']}** ({r['risk_pct']}%)<br>"
