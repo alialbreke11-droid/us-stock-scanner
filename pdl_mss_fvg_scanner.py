@@ -127,9 +127,6 @@ st.markdown(
 st.title("🎯 ماسح سيولة الأمس (PDL + MSS + FVG) — الأسهم الأمريكية")
 
 
-# ==============================================================================
-# إدارة حفظ الصفقات في ملف CSV للمراجعة الأسبوعية
-# ==============================================================================
 def load_trades() -> pd.DataFrame:
     if os.path.exists(TRADES_FILE):
         try:
@@ -150,6 +147,8 @@ def save_trades(df: pd.DataFrame) -> None:
 def add_trade(
     symbol: str, pdl: float, pdh: float, fvg_zone: str, entry: float, sl: float, target_pdh: float, rr: float
 ) -> None:
+    if sl is None or sl >= entry:
+        return
     df = load_trades()
     active_same = df[(df["symbol"] == symbol) & (df["status"] == "نشطة")]
     if not active_same.empty:
@@ -175,9 +174,6 @@ def add_trade(
     save_trades(df)
 
 
-# ==============================================================================
-# الشريط الجانبي للإعدادات
-# ==============================================================================
 with st.sidebar:
     st.header("⚙️ إعدادات نموذج سيولة الأمس")
 
@@ -198,9 +194,6 @@ with st.sidebar:
     run_scan = st.button("🔍 فحص الفرص الآن", type="primary", use_container_width=True)
 
 
-# ==============================================================================
-# دوال التحليل: قمة/قاع الأمس + سحب السيولة + MSS + FVG
-# ==============================================================================
 def get_live_price(symbol: str) -> float | None:
     try:
         df = yf.Ticker(symbol).history(period="1d", interval="1m")
@@ -226,7 +219,6 @@ def analyze_pdl_mss_fvg(symbol: str) -> dict | None:
         if len(df_1d) < 2 or len(df_tf) < 25:
             return None
 
-        # قمة وقاع الأمس من الفريم اليومي
         yesterday = df_1d.iloc[-2]
         pdh = round(float(yesterday["High"]), 2)
         pdl = round(float(yesterday["Low"]), 2)
@@ -234,7 +226,6 @@ def analyze_pdl_mss_fvg(symbol: str) -> dict | None:
         recent = df_tf.tail(32).copy()
         current_price = round(float(recent["Close"].iloc[-1]), 2)
 
-        # 1. التحقق من سحب السيولة أسفل قاع الأمس (PDL)
         sweep_indices = [i for i in range(3, len(recent) - 3) if float(recent["Low"].iloc[i]) < pdl]
         swept_pdl = len(sweep_indices) > 0
 
@@ -245,17 +236,14 @@ def analyze_pdl_mss_fvg(symbol: str) -> dict | None:
 
         if swept_pdl:
             sweep_idx = sweep_indices[-1]
-            # أعلى قمة فرعية قبل السحب مباشرة (مرجع MSS)
             lookback_start = max(0, sweep_idx - 8)
             swing_high = float(recent["High"].iloc[lookback_start:sweep_idx].max())
 
-            # 2. التحقق من كسر القمة الفرعية (MSS) بعد السحب
             post_sweep = recent.iloc[sweep_idx + 1 :]
             mss_bars = post_sweep[post_sweep["Close"] > swing_high]
             if not mss_bars.empty:
                 mss_confirmed = True
 
-            # 3. البحث عن آخر فجوة قيمة عادلة صعودية (FVG) في موجة الصعود بعد السحب
             for k in range(len(recent) - 3, sweep_idx - 1, -1):
                 c1_high = float(recent["High"].iloc[k])
                 c2_bullish = float(recent["Close"].iloc[k + 1]) > float(recent["Open"].iloc[k + 1])
@@ -265,19 +253,30 @@ def analyze_pdl_mss_fvg(symbol: str) -> dict | None:
                     fvg_high = round(c3_low, 2)
                     break
 
+        entry_price = current_price
+        stop_loss = None
+        rr_ratio = None
+
         if fvg_low is not None and fvg_high is not None:
             in_fvg = (fvg_low * 0.998) <= current_price <= (fvg_high * 1.003)
             near_fvg = (not in_fvg) and (fvg_high < current_price <= fvg_high * 1.01)
-            stop_loss = round(fvg_low * (1 - sl_buffer_pct / 100.0), 2)
-        else:
-            stop_loss = round(pdl * (1 - sl_buffer_pct / 100.0), 2)
+            candidate_sl = round(fvg_low * (1 - sl_buffer_pct / 100.0), 2)
+            # التأكد أن الستوب أسفل الدخول دائماً وأن الهدف أعلى الدخول
+            if candidate_sl < entry_price and pdh > entry_price:
+                stop_loss = candidate_sl
+                risk = entry_price - stop_loss
+                reward = pdh - entry_price
+                rr_ratio = round(reward / risk, 2)
 
-        entry_price = current_price
-        risk = max(entry_price - stop_loss, 0.01)
-        reward = max(pdh - entry_price, 0.0)
-        rr_ratio = round(reward / risk, 2)
-
-        signal_active = swept_pdl and mss_confirmed and (fvg_low is not None) and in_fvg and (rr_ratio >= min_rr)
+        signal_active = (
+            swept_pdl
+            and mss_confirmed
+            and (fvg_low is not None)
+            and in_fvg
+            and (stop_loss is not None)
+            and (rr_ratio is not None)
+            and (rr_ratio >= min_rr)
+        )
         fvg_str = f"{fvg_low:.2f} - {fvg_high:.2f}" if fvg_low and fvg_high else "-"
 
         return {
@@ -301,7 +300,6 @@ def analyze_pdl_mss_fvg(symbol: str) -> dict | None:
 
 
 def update_active_trades_status() -> pd.DataFrame:
-    """متابعة الصفقة حتى تحقق قمة الأمس (PDH ✅) أو تضرب الستوب (❌)."""
     df = load_trades()
     if df.empty:
         return df
@@ -341,9 +339,6 @@ def update_active_trades_status() -> pd.DataFrame:
     return df
 
 
-# ==============================================================================
-# تشغيل الفحص بالتوازي
-# ==============================================================================
 if run_scan or auto_refresh or "mss_scan_results" not in st.session_state:
     with st.spinner("⚡ جاري فحص سحب قاع الأمس ونموذج MSS + FVG..."):
         with ThreadPoolExecutor(max_workers=6) as ex:
@@ -363,9 +358,6 @@ if run_scan or auto_refresh or "mss_scan_results" not in st.session_state:
 trades_df = update_active_trades_status()
 scan_results = st.session_state.get("mss_scan_results", [])
 
-# ==============================================================================
-# الشاشات الثلاث
-# ==============================================================================
 tab1, tab2, tab3 = st.tabs([
     "1️⃣ فرص سيولة الأمس (MSS + FVG)",
     "2️⃣ متابعة الصفقات النشطة",
@@ -408,20 +400,28 @@ with tab1:
                     b3 = f"<span class='{'pill-green' if r['in_fvg'] else 'pill-neutral'}'>ملامسة FVG</span>"
                     st.markdown(f"**مراحل النموذج ({entry_tf}):**<br>{b1} {b2} {b3}", unsafe_allow_html=True)
                 with cols[3]:
-                    st.markdown(
-                        f"دخول: **${r['entry']}** | ستوب: **${r['stop_loss']}**<br>"
-                        f"الهدف (قمة الأمس): **${r['target_pdh']}**<br>"
-                        f"العائد للمخاطرة: **1:{r['rr_ratio']}**",
-                        unsafe_allow_html=True,
-                    )
-                with cols[4]:
-                    if st.button("➕ متابعة الصفقة", key=f"open_{r['symbol']}", use_container_width=True):
-                        add_trade(
-                            r["symbol"], r["pdl"], r["pdh"], r["fvg_zone"],
-                            r["entry"], r["stop_loss"], r["target_pdh"], r["rr_ratio"]
+                    if r["stop_loss"] is not None:
+                        st.markdown(
+                            f"دخول: **${r['entry']}** | ستوب: **${r['stop_loss']}**<br>"
+                            f"الهدف (قمة الأمس): **${r['target_pdh']}**<br>"
+                            f"العائد للمخاطرة: **1:{r['rr_ratio']}**",
+                            unsafe_allow_html=True,
                         )
-                        st.success(f"تمت إضافة {r['symbol']} للمتابعة")
-                        st.rerun()
+                    else:
+                        st.markdown(
+                            f"الهدف (قمة الأمس): **${r['target_pdh']}**<br>"
+                            f"<small>⏳ بانتظار اكتمال MSS و FVG لحساب الدخول والستوب</small>",
+                            unsafe_allow_html=True,
+                        )
+                with cols[4]:
+                    if r["stop_loss"] is not None:
+                        if st.button("➕ متابعة الصفقة", key=f"open_{r['symbol']}", use_container_width=True):
+                            add_trade(
+                                r["symbol"], r["pdl"], r["pdh"], r["fvg_zone"],
+                                r["entry"], r["stop_loss"], r["target_pdh"], r["rr_ratio"]
+                            )
+                            st.success(f"تمت إضافة {r['symbol']} للمتابعة")
+                            st.rerun()
 
 with tab2:
     active_df = trades_df[trades_df["status"] == "نشطة"]
