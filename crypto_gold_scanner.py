@@ -135,6 +135,12 @@ def load_trades() -> pd.DataFrame:
             for col in TRADE_COLUMNS:
                 if col not in df.columns:
                     df[col] = ""
+            for col in ("symbol", "open_time", "close_time", "ob_zone", "status", "notes"):
+                if col in df.columns:
+                    df[col] = df[col].fillna("").astype(str)
+            for col in ("entry", "stop_loss", "target_1", "target_2", "exit_price", "pnl_pct"):
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
             return df[TRADE_COLUMNS]
         except Exception:
             pass
