@@ -362,7 +362,7 @@ def fetch_ohlcv(symbol: str, interval: str, period: str = "10d") -> pd.DataFrame
         if interval == "4h":
             yf_interval = "1h"
             yf_period = "60d"
-        df = yf.download(symbol, period=yf_period, interval=yf_interval, progress=False, auto_adjust=False)
+        df = yf.download(symbol, period=yf_period, interval=yf_interval, progress=False, auto_adjust=False, threads=False, timeout=8)
         if df is None or df.empty:
             return pd.DataFrame()
         if isinstance(df.columns, pd.MultiIndex):
@@ -924,7 +924,7 @@ def update_active_trades_status() -> None:
 # ==============================================================================
 # الشريط الجانبي (إعدادات نموذج اليونيكورن)
 # ==============================================================================
-US_STOCKS_DEFAULT = "NVDA, AAPL, TSLA, MSFT, AMZN, META, AMD, GOOGL, NFLX, AVGO, SPY, QQQ"
+US_STOCKS_DEFAULT = "NVDA, AAPL, TSLA, MSFT, AMZN, META, AMD, SPY"
 CRYPTO_GOLD_DEFAULT = "BTC-USD, ETH-USD, SOL-USD, XRP-USD, GC=F, SI=F, NQ=F, ES=F"
 
 if "unicorn_market" not in st.session_state:
@@ -990,41 +990,46 @@ tab1, tab2, tab3 = st.tabs(["🦄 نتائج الفحص المباشر", "📓 �
 
 symbols = [s.strip().upper() for s in tickers_input.split(",") if s.strip()]
 
-if run_scan_btn or "unicorn_results" not in st.session_state:
-    with st.spinner("⏳ جاري فحص سحب السيولة + MSS + تداخل البريكر والفجوة..."):
-        results = []
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            futures = [
-                ex.submit(scan_symbol, sym, exec_tf, htf_tf, direction_mode, use_midpoint, strict_first)
-                for sym in symbols
-            ]
-            for fut in futures:
-                try:
-                    results.extend(fut.result())
-                except Exception:
-                    pass
-        results.sort(key=lambda x: x["score"], reverse=True)
-        st.session_state["unicorn_results"] = results
+with tab1:
+    top_btn = st.button("🔄 تحديث وفحص نموذج اليونيكورن الآن", use_container_width=True)
 
-        if auto_log:
-            for item in results:
-                if item["score"] >= 65:
-                    oz = f"{item['overlap_zone'][0]:.4f} - {item['overlap_zone'][1]:.4f}"
-                    add_trade(
-                        symbol=item["symbol"],
-                        direction=item["direction"],
-                        timeframe=item["timeframe"],
-                        overlap_zone=oz,
-                        htf_confluence=item["htf_note"],
-                        score=item["score"],
-                        entry=item["entry"],
-                        sl=item["stop_loss"],
-                        t1=item["target_1"],
-                        t2=item["target_2"],
-                        rr=item["rr_ratio"],
-                    )
+if run_scan_btn or top_btn or "unicorn_results" not in st.session_state:
+    with tab1:
+        with st.spinner("⏳ جاري فحص سحب السيولة + MSS + تداخل البريكر والفجوة..."):
+            results = []
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                futures = [
+                    ex.submit(scan_symbol, sym, exec_tf, htf_tf, direction_mode, use_midpoint, strict_first)
+                    for sym in symbols
+                ]
+                for fut in futures:
+                    try:
+                        results.extend(fut.result())
+                    except Exception:
+                        pass
+            results.sort(key=lambda x: x["score"], reverse=True)
+            st.session_state["unicorn_results"] = results
 
-        update_active_trades_status()
+            if auto_log:
+                for item in results:
+                    if item["score"] >= 65:
+                        oz = f"{item['overlap_zone'][0]:.4f} - {item['overlap_zone'][1]:.4f}"
+                        add_trade(
+                            symbol=item["symbol"],
+                            direction=item["direction"],
+                            timeframe=item["timeframe"],
+                            overlap_zone=oz,
+                            htf_confluence=item["htf_note"],
+                            score=item["score"],
+                            entry=item["entry"],
+                            sl=item["stop_loss"],
+                            t1=item["target_1"],
+                            t2=item["target_2"],
+                            rr=item["rr_ratio"],
+                        )
+
+            update_active_trades_status()
+
 
 results = st.session_state.get("unicorn_results", [])
 filtered_results = [r for r in results if r["score"] >= min_score]
