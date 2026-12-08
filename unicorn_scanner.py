@@ -1,0 +1,1122 @@
+import base64
+import io
+import json
+import os
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+import numpy as np
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+
+# ==============================================================================
+# إعداد الصفحة والتصميم الداكن المتوافق مع الجوال (RTL آمن)
+# ==============================================================================
+st.set_page_config(
+    page_title="ماسح نموذج اليونيكورن (Unicorn: Sweep + MSS + Breaker + FVG)",
+    page_icon="🦄",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+TRADES_FILE = "unicorn_trades.csv"
+GITHUB_REPO_DEFAULT = "alialbreke11-droid/us-stock-scanner"
+
+TRADE_COLUMNS = [
+    "id",
+    "symbol",
+    "direction",
+    "timeframe",
+    "open_time",
+    "close_time",
+    "overlap_zone",
+    "htf_confluence",
+    "score",
+    "entry",
+    "stop_loss",
+    "target_1",
+    "target_2",
+    "rr_ratio",
+    "exit_price",
+    "status",
+    "pnl_pct",
+    "notes",
+]
+
+st.markdown(
+    """
+    <style>
+    .stApp {
+        background-color: #0b1120 !important;
+        color: #f1f5f9 !important;
+    }
+    .block-container {
+        direction: rtl;
+        text-align: right;
+        padding-top: 1.5rem !important;
+    }
+    h1 {
+        font-size: 1.4rem !important;
+        color: #f8fafc !important;
+        line-height: 1.4 !important;
+    }
+    h2, h3, p, span, label, small, div {
+        color: #e2e8f0;
+    }
+    section[data-testid="stSidebar"] {
+        background-color: #0f172a !important;
+        direction: rtl;
+        text-align: right;
+    }
+    div[data-testid="stMetric"] {
+        background-color: #111a2e !important;
+        border: 1px solid #1e293b !important;
+        padding: 12px 16px;
+        border-radius: 12px;
+    }
+    div[data-testid="stMetricValue"], div[data-testid="stMetricLabel"] {
+        color: #ffffff !important;
+    }
+    button[kind="secondary"], button[data-testid="baseButton-secondary"] {
+        background-color: #1e293b !important;
+        color: #f8fafc !important;
+        border: 1px solid #334155 !important;
+    }
+    [data-baseweb="tab"] {
+        color: #cbd5e1 !important;
+        font-weight: 600;
+    }
+    .pill-green {
+        background-color: #059669;
+        color: #ffffff !important;
+        padding: 3px 9px;
+        border-radius: 8px;
+        font-weight: 700;
+        font-size: 12px;
+        display: inline-block;
+        margin: 1px;
+    }
+    .pill-red {
+        background-color: #dc2626;
+        color: #ffffff !important;
+        padding: 3px 9px;
+        border-radius: 8px;
+        font-weight: 700;
+        font-size: 12px;
+        display: inline-block;
+        margin: 1px;
+    }
+    .pill-gold {
+        background-color: #d97706;
+        color: #ffffff !important;
+        padding: 3px 9px;
+        border-radius: 8px;
+        font-weight: 700;
+        font-size: 12px;
+        display: inline-block;
+        margin: 1px;
+    }
+    .pill-purple {
+        background-color: #7c3aed;
+        color: #ffffff !important;
+        padding: 3px 9px;
+        border-radius: 8px;
+        font-weight: 700;
+        font-size: 12px;
+        display: inline-block;
+        margin: 1px;
+    }
+    .pill-neutral {
+        background-color: #475569;
+        color: #e2e8f0 !important;
+        padding: 3px 9px;
+        border-radius: 8px;
+        font-weight: 700;
+        font-size: 12px;
+        display: inline-block;
+        margin: 1px;
+    }
+    .unicorn-card {
+        background-color: #111a2e;
+        border: 1px solid #1e293b;
+        border-radius: 14px;
+        padding: 14px 16px;
+        margin-bottom: 12px;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+st.title("🦄 ماسح نموذج اليونيكورن (Sweep + MSS + Breaker + FVG)")
+
+
+# ==============================================================================
+# التخزين الدائم في GitHub (عبر GITHUB_TOKEN في Streamlit Secrets)
+# ==============================================================================
+def _get_gh_config():
+    try:
+        token = st.secrets.get("GITHUB_TOKEN", "")
+        repo = st.secrets.get("GITHUB_REPO", GITHUB_REPO_DEFAULT)
+        return str(token).strip(), str(repo).strip()
+    except Exception:
+        return "", GITHUB_REPO_DEFAULT
+
+
+def _gh_read_csv(filename: str) -> tuple[pd.DataFrame | None, str | None]:
+    token, repo = _get_gh_config()
+    if not token:
+        return None, None
+    url = f"https://api.github.com/repos/{repo}/contents/{filename}"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "Streamlit-Unicorn-Scanner",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = base64.b64decode(data["content"]).decode("utf-8-sig")
+        return pd.read_csv(io.StringIO(content)), data.get("sha")
+    except Exception:
+        return None, None
+
+
+def _gh_write_csv(df: pd.DataFrame, filename: str) -> None:
+    token, repo = _get_gh_config()
+    if not token:
+        return
+    url = f"https://api.github.com/repos/{repo}/contents/{filename}"
+    sha = None
+    try:
+        req_get = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "Streamlit-Unicorn-Scanner",
+            },
+        )
+        with urllib.request.urlopen(req_get, timeout=6) as resp:
+            sha = json.loads(resp.read().decode("utf-8")).get("sha")
+    except Exception:
+        pass
+
+    csv_b64 = base64.b64encode(df.to_csv(index=False).encode("utf-8-sig")).decode("ascii")
+    payload = {"message": f"Update {filename}", "content": csv_b64, "branch": "main"}
+    if sha:
+        payload["sha"] = sha
+    try:
+        req_put = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            method="PUT",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
+                "User-Agent": "Streamlit-Unicorn-Scanner",
+            },
+        )
+        urllib.request.urlopen(req_put, timeout=8).close()
+    except Exception:
+        pass
+
+
+def load_trades() -> pd.DataFrame:
+    df, _ = _gh_read_csv(TRADES_FILE)
+    if df is None and os.path.exists(TRADES_FILE):
+        try:
+            df = pd.read_csv(TRADES_FILE)
+        except Exception:
+            df = None
+    if df is None:
+        return pd.DataFrame(columns=TRADE_COLUMNS)
+
+    for col in TRADE_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+
+    str_cols = ("symbol", "direction", "timeframe", "open_time", "close_time", "overlap_zone", "htf_confluence", "status", "notes")
+    for col in str_cols:
+        if col in df.columns:
+            df[col] = df[col].fillna("").astype(str)
+
+    num_cols = ("entry", "stop_loss", "target_1", "target_2", "rr_ratio", "exit_price", "pnl_pct")
+    for col in num_cols:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
+
+    if "score" in df.columns:
+        df["score"] = pd.to_numeric(df["score"], errors="coerce").fillna(0).astype(int)
+
+    return df[TRADE_COLUMNS]
+
+
+def save_trades(df: pd.DataFrame) -> None:
+    df.to_csv(TRADES_FILE, index=False)
+    _gh_write_csv(df, TRADES_FILE)
+
+
+def add_trade(
+    symbol: str,
+    direction: str,
+    timeframe: str,
+    overlap_zone: str,
+    htf_confluence: str,
+    score: int,
+    entry: float,
+    sl: float,
+    t1: float,
+    t2: float,
+    rr: float,
+) -> None:
+    if direction == "شراء" and not (sl < entry < t1):
+        return
+    if direction == "بيع" and not (t1 < entry < sl):
+        return
+
+    df = load_trades()
+    active_same = df[(df["symbol"] == symbol) & (df["direction"] == direction) & (df["status"] == "نشطة")]
+    if not active_same.empty:
+        return
+
+    new_row = {
+        "id": int(time.time() * 1000),
+        "symbol": symbol,
+        "direction": direction,
+        "timeframe": timeframe,
+        "open_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "close_time": "",
+        "overlap_zone": overlap_zone,
+        "htf_confluence": htf_confluence,
+        "score": int(score),
+        "entry": float(entry),
+        "stop_loss": float(sl),
+        "target_1": float(t1),
+        "target_2": float(t2),
+        "rr_ratio": float(rr),
+        "exit_price": np.nan,
+        "status": "نشطة",
+        "pnl_pct": 0.0,
+        "notes": "",
+    }
+    df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
+    save_trades(df)
+
+
+# ==============================================================================
+# جلب البيانات (Binance مباشر للعملات الرقمية + yfinance للأسهم والذهب والمؤشرات)
+# ==============================================================================
+def is_crypto_symbol(symbol: str) -> bool:
+    s = symbol.upper().strip()
+    return s.endswith("-USD") and "=" not in s
+
+
+def _fetch_binance_klines(symbol: str, interval: str, limit: int = 250) -> pd.DataFrame:
+    pair = symbol.upper().replace("-USD", "USDT")
+    interval_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d"}
+    b_int = interval_map.get(interval, interval)
+    endpoints = [
+        f"https://data-api.binance.vision/api/v3/klines?symbol={pair}&interval={b_int}&limit={limit}",
+        f"https://api.binance.com/api/v3/klines?symbol={pair}&interval={b_int}&limit={limit}",
+    ]
+    for url in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            if not raw:
+                continue
+            df = pd.DataFrame(
+                raw,
+                columns=[
+                    "open_time", "Open", "High", "Low", "Close", "Volume",
+                    "close_time", "qav", "trades", "tbbav", "tbqav", "ignore",
+                ],
+            )
+            df.index = pd.to_datetime(df["open_time"], unit="ms", utc=True)
+            for col in ("Open", "High", "Low", "Close", "Volume"):
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+            return df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+        except Exception:
+            continue
+    return pd.DataFrame()
+
+
+def fetch_ohlcv(symbol: str, interval: str, period: str = "10d") -> pd.DataFrame:
+    if is_crypto_symbol(symbol):
+        limit = 300 if interval in ("5m", "15m", "1m") else 200
+        df = _fetch_binance_klines(symbol, interval, limit=limit)
+        if not df.empty:
+            return df
+
+    try:
+        yf_interval = interval
+        yf_period = period
+        if interval == "4h":
+            yf_interval = "1h"
+            yf_period = "60d"
+        df = yf.download(symbol, period=yf_period, interval=yf_interval, progress=False, auto_adjust=False)
+        if df is None or df.empty:
+            return pd.DataFrame()
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df = df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+        if interval == "4h" and not df.empty:
+            df = (
+                df.resample("4h")
+                .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+                .dropna()
+            )
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def fetch_top_5_binance_gainers() -> list[tuple[str, float]]:
+    stablecoins = {"USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "BUSDUSDT", "USDPUSDT", "DAIUSDT", "EURUSDT"}
+    endpoints = [
+        "https://data-api.binance.vision/api/v3/ticker/24hr",
+        "https://api.binance.com/api/v3/ticker/24hr",
+    ]
+    for url in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            candidates = []
+            for item in data:
+                sym = item.get("symbol", "")
+                if not sym.endswith("USDT") or sym in stablecoins:
+                    continue
+                if any(x in sym for x in ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")):
+                    continue
+                quote_vol = float(item.get("quoteVolume", 0) or 0)
+                pct = float(item.get("priceChangePercent", 0) or 0)
+                if quote_vol >= 10_000_000 and pct > 0:
+                    candidates.append((sym.replace("USDT", "-USD"), round(pct, 2)))
+            candidates.sort(key=lambda x: x[1], reverse=True)
+            return candidates[:5]
+        except Exception:
+            continue
+    return []
+
+
+# ==============================================================================
+# منطق نموذج اليونيكورن (Sweep + MSS + Breaker + FVG Overlap)
+# ==============================================================================
+def _find_swing_lows(df: pd.DataFrame, wing: int = 3) -> list[int]:
+    lows = df["Low"].values
+    res = []
+    for i in range(wing, len(df) - wing):
+        if lows[i] == min(lows[i - wing : i + wing + 1]):
+            res.append(i)
+    return res
+
+
+def _find_swing_highs(df: pd.DataFrame, wing: int = 3) -> list[int]:
+    highs = df["High"].values
+    res = []
+    for i in range(wing, len(df) - wing):
+        if highs[i] == max(highs[i - wing : i + wing + 1]):
+            res.append(i)
+    return res
+
+
+def check_htf_confluence(htf_df: pd.DataFrame, price: float, direction: str) -> tuple[bool, str]:
+    """التحقق من وجود منطقة طلب/عرض أو سحب سيولة على الفريم الأعلى (4h أو 1D)."""
+    if htf_df is None or len(htf_df) < 15:
+        return False, "غير متاح"
+
+    recent = htf_df.iloc[-30:]
+    # البحث عن FVG أو Order Block قريب على الفريم الأعلى في نفس اتجاه الصفقة
+    for i in range(len(recent) - 1, 2, -1):
+        if direction == "شراء":
+            # FVG شرائي أو منطقة طلب قريبة
+            if recent["Low"].iloc[i] > recent["High"].iloc[i - 2]:
+                zone_low = float(recent["High"].iloc[i - 2])
+                zone_high = float(recent["Low"].iloc[i])
+                if zone_low * 0.985 <= price <= zone_high * 1.02:
+                    return True, "منطقة طلب/فجوة FVG على الفريم الأعلى"
+            # أو سحب قاع حديث على الفريم الأعلى والارتداد منه
+            prev_low = float(recent["Low"].iloc[max(0, i - 6) : i].min())
+            if recent["Low"].iloc[i] < prev_low and recent["Close"].iloc[i] > prev_low:
+                if abs(price - prev_low) / max(price, 1e-9) <= 0.03:
+                    return True, "سحب سيولة قاع على الفريم الأعلى"
+        else:
+            if recent["High"].iloc[i] < recent["Low"].iloc[i - 2]:
+                zone_low = float(recent["High"].iloc[i])
+                zone_high = float(recent["Low"].iloc[i - 2])
+                if zone_low * 0.98 <= price <= zone_high * 1.015:
+                    return True, "منطقة عرض/فجوة FVG على الفريم الأعلى"
+            prev_high = float(recent["High"].iloc[max(0, i - 6) : i].max())
+            if recent["High"].iloc[i] > prev_high and recent["Close"].iloc[i] < prev_high:
+                if abs(price - prev_high) / max(price, 1e-9) <= 0.03:
+                    return True, "سحب سيولة قمة على الفريم الأعلى"
+
+    return False, "خارج منطقة الفريم الأعلى"
+
+
+def _htf_opposing_liquidity(htf_df: pd.DataFrame, price: float, direction: str) -> float | None:
+    if htf_df is None or len(htf_df) < 10:
+        return None
+    recent = htf_df.iloc[-40:]
+    if direction == "شراء":
+        highs = [float(h) for h in recent["High"].values if h > price * 1.003]
+        return min(highs) if highs else float(recent["High"].max())
+    else:
+        lows = [float(l) for l in recent["Low"].values if l < price * 0.997]
+        return max(lows) if lows else float(recent["Low"].min())
+
+
+def detect_unicorn_setup(
+    df: pd.DataFrame,
+    htf_df: pd.DataFrame,
+    direction: str,
+    use_midpoint_entry: bool = False,
+    strict_first_test: bool = True,
+) -> dict | None:
+    """
+    يكتشف نموذج اليونيكورن (Sweep + MSS + Breaker + FVG Overlap) في الاتجاه المطلوب.
+    """
+    if df is None or len(df) < 40:
+        return None
+
+    work = df.iloc[-120:].copy()
+    opens = work["Open"].values
+    highs = work["High"].values
+    lows = work["Low"].values
+    closes = work["Close"].values
+    n = len(work)
+    current_price = float(closes[-1])
+
+    swing_lows = _find_swing_lows(work, wing=3)
+    swing_highs = _find_swing_highs(work, wing=3)
+
+    best_setup = None
+
+    if direction == "شراء":
+        # نفحص القيعان المكسورة حديثاً (آخر 50 شمعة)
+        for sw_idx in reversed(swing_lows):
+            if sw_idx < 6 or sw_idx > n - 8:
+                continue
+            prev_low = float(lows[sw_idx])
+
+            # 1. البحث عن سحب السيولة بعد القاع السابق
+            sweep_idx = None
+            sweep_low = prev_low
+            for j in range(sw_idx + 2, min(n - 4, sw_idx + 30)):
+                if lows[j] < prev_low:
+                    # تحديث أعمق نقطة في السحب قبل الارتداد
+                    local_end = min(n - 3, j + 5)
+                    sub_min_rel = int(np.argmin(lows[j:local_end]))
+                    sweep_idx = j + sub_min_rel
+                    sweep_low = float(lows[sweep_idx])
+                    break
+
+            if sweep_idx is None:
+                continue
+
+            # 2. القمة المفصلية (آخر قمة واضحة قبل كسر القاع)
+            pivot_slice = highs[sw_idx : sweep_idx]
+            if len(pivot_slice) < 2:
+                continue
+            pivot_rel = int(np.argmax(pivot_slice))
+            pivot_idx = sw_idx + pivot_rel
+            pivot_high = float(highs[pivot_idx])
+            if sweep_idx - pivot_idx < 2:
+                continue
+
+            # 3. MSS + Displacement: كسر القمة المفصلية بإغلاق قوي بعد القاع المسحوب
+            mss_idx = None
+            for k in range(sweep_idx + 1, min(n - 1, sweep_idx + 20)):
+                if closes[k] > pivot_high:
+                    mss_idx = k
+                    break
+            if mss_idx is None:
+                continue
+
+            # قياس قوة الانزياح (Displacement)
+            leg_o = opens[sweep_idx + 1 : mss_idx + 1]
+            leg_c = closes[sweep_idx + 1 : mss_idx + 1]
+            leg_h = highs[sweep_idx + 1 : mss_idx + 1]
+            leg_l = lows[sweep_idx + 1 : mss_idx + 1]
+            ranges = np.maximum(leg_h - leg_l, 1e-9)
+            body_ratios = np.abs(leg_c - leg_o) / ranges
+            bull_candles = int(np.sum(leg_c > leg_o))
+            avg_body_ratio = float(np.mean(body_ratios)) if len(body_ratios) > 0 else 0.0
+            if avg_body_ratio < 0.42 or bull_candles == 0:
+                continue
+
+            # 4a. Bullish Breaker Block: آخر شمعة صاعدة في الساق الهابطة (بين pivot_idx و sweep_idx)
+            breaker_idx = None
+            for b in range(sweep_idx - 1, pivot_idx - 1, -1):
+                if closes[b] > opens[b]:
+                    breaker_idx = b
+                    break
+            if breaker_idx is None:
+                continue
+            breaker_low = float(lows[breaker_idx])
+            breaker_high = float(highs[breaker_idx])
+
+            # 4b. Bullish FVG في موجة الصعود (MSS)
+            fvg_found = None
+            search_end = min(n, mss_idx + 3)
+            for f in range(max(2, sweep_idx + 2), search_end):
+                if lows[f] > highs[f - 2]:
+                    f_low = float(highs[f - 2])
+                    f_high = float(lows[f])
+                    o_low = max(f_low, breaker_low)
+                    o_high = min(f_high, breaker_high)
+                    if o_low <= o_high:
+                        fvg_found = (f, f_low, f_high, o_low, o_high)
+                        break
+
+            if fvg_found is None:
+                continue
+
+            fvg_idx, fvg_low, fvg_high, overlap_low, overlap_high = fvg_found
+
+            # التأكد أن السعر الحالي لم يكسر منطقة البريكر أو القاع المسحوب هبوطاً
+            if np.min(closes[fvg_idx + 1 :]) < breaker_low * 0.997 if fvg_idx + 1 < n else False:
+                continue
+            if current_price < breaker_low * 0.998:
+                continue
+
+            # 5. شرط الاختبار الأول فقط (First Retest)
+            # نحسب عدد المرات التي دخل فيها السعر منطقة التداخل ثم غادرها صعوداً بعد تشكيل الفجوة
+            touch_bounces = 0
+            in_zone = False
+            for t in range(fvg_idx + 1, n - 1):
+                if lows[t] <= overlap_high and highs[t] >= overlap_low:
+                    in_zone = True
+                elif in_zone and closes[t] > overlap_high * 1.001:
+                    touch_bounces += 1
+                    in_zone = False
+
+            if strict_first_test and touch_bounces >= 1:
+                continue
+
+            # حساب الدخول، الوقف، والأهداف
+            entry_price = (overlap_low + overlap_high) / 2.0 if use_midpoint_entry else overlap_high
+            # لا معنى لصفقة شراء سعرها الحالي أقل بكثير من الوقف أو تجاوز الهدف بالفعل
+            stop_loss = min(breaker_low, sweep_low) if (entry_price - sweep_low) <= (entry_price - breaker_low) * 1.35 else breaker_low
+            stop_loss = stop_loss * 0.9985
+            if stop_loss >= entry_price:
+                continue
+
+            # الهدف الأول: أقرب سيولة مقابلة واضحة (قمة سابقة واضحة أو 1:2 كحد أدنى)
+            opposing_highs = [float(highs[h]) for h in swing_highs if h < pivot_idx and highs[h] > entry_price * 1.004]
+            nearest_liq = min(opposing_highs) if opposing_highs else float(max(highs[mss_idx], pivot_high * 1.005))
+            risk = entry_price - stop_loss
+            min_t1 = entry_price + 2.0 * risk
+            target_1 = max(nearest_liq, min_t1)
+
+            htf_liq = _htf_opposing_liquidity(htf_df, entry_price, "شراء")
+            target_2 = max(target_1 * 1.01, htf_liq) if htf_liq and htf_liq > target_1 else entry_price + 3.0 * risk
+            rr_ratio = round((target_1 - entry_price) / risk, 2)
+
+            # التحقق من حالة السعر مقارنة بمنطقة الدخول
+            dist_pct = ((current_price - overlap_high) / entry_price) * 100
+            if overlap_low <= current_price <= overlap_high * 1.003:
+                entry_state = "🎯 داخل منطقة التداخل الآن"
+            elif current_price > overlap_high and dist_pct <= 2.2:
+                entry_state = f"⏳ بانتظار العودة للاختبار (+{dist_pct:.2f}%)"
+            elif current_price > overlap_high:
+                entry_state = f"🚀 بعيد عن المنطقة (+{dist_pct:.2f}%)"
+            else:
+                entry_state = "⚠️ عند الحد السفلي للمنطقة"
+
+            htf_ok, htf_note = check_htf_confluence(htf_df, overlap_low, "شراء")
+
+            # التقييم 0 - 100%
+            score = 45  # اكتمال Sweep + MSS + Breaker + FVG
+            disp_pts = 20 if avg_body_ratio >= 0.62 else (14 if avg_body_ratio >= 0.50 else 8)
+            htf_pts = 20 if htf_ok else 0
+            first_test_pts = 15 if touch_bounces == 0 else 5
+            score += disp_pts + htf_pts + first_test_pts
+
+            best_setup = {
+                "direction": "شراء",
+                "current_price": current_price,
+                "sweep_level": prev_low,
+                "pivot_level": pivot_high,
+                "breaker_zone": (breaker_low, breaker_high),
+                "fvg_zone": (fvg_low, fvg_high),
+                "overlap_zone": (overlap_low, overlap_high),
+                "entry": entry_price,
+                "stop_loss": stop_loss,
+                "target_1": target_1,
+                "target_2": target_2,
+                "rr_ratio": rr_ratio,
+                "displacement_pct": round(avg_body_ratio * 100, 1),
+                "htf_ok": htf_ok,
+                "htf_note": htf_note,
+                "first_test": touch_bounces == 0,
+                "entry_state": entry_state,
+                "dist_pct": round(abs(dist_pct), 2),
+                "score": min(100, score),
+            }
+            break
+
+    else:
+        # حالة البيع (Bearish Unicorn)
+        for sw_idx in reversed(swing_highs):
+            if sw_idx < 6 or sw_idx > n - 8:
+                continue
+            prev_high = float(highs[sw_idx])
+
+            sweep_idx = None
+            sweep_high = prev_high
+            for j in range(sw_idx + 2, min(n - 4, sw_idx + 30)):
+                if highs[j] > prev_high:
+                    local_end = min(n - 3, j + 5)
+                    sub_max_rel = int(np.argmax(highs[j:local_end]))
+                    sweep_idx = j + sub_max_rel
+                    sweep_high = float(highs[sweep_idx])
+                    break
+
+            if sweep_idx is None:
+                continue
+
+            pivot_slice = lows[sw_idx : sweep_idx]
+            if len(pivot_slice) < 2:
+                continue
+            pivot_rel = int(np.argmin(pivot_slice))
+            pivot_idx = sw_idx + pivot_rel
+            pivot_low = float(lows[pivot_idx])
+            if sweep_idx - pivot_idx < 2:
+                continue
+
+            mss_idx = None
+            for k in range(sweep_idx + 1, min(n - 1, sweep_idx + 20)):
+                if closes[k] < pivot_low:
+                    mss_idx = k
+                    break
+            if mss_idx is None:
+                continue
+
+            leg_o = opens[sweep_idx + 1 : mss_idx + 1]
+            leg_c = closes[sweep_idx + 1 : mss_idx + 1]
+            leg_h = highs[sweep_idx + 1 : mss_idx + 1]
+            leg_l = lows[sweep_idx + 1 : mss_idx + 1]
+            ranges = np.maximum(leg_h - leg_l, 1e-9)
+            body_ratios = np.abs(leg_c - leg_o) / ranges
+            bear_candles = int(np.sum(leg_c < leg_o))
+            avg_body_ratio = float(np.mean(body_ratios)) if len(body_ratios) > 0 else 0.0
+            if avg_body_ratio < 0.42 or bear_candles == 0:
+                continue
+
+            # Bearish Breaker Block: آخر شمعة هابطة في الساق الصاعدة قبل السحب
+            breaker_idx = None
+            for b in range(sweep_idx - 1, pivot_idx - 1, -1):
+                if closes[b] < opens[b]:
+                    breaker_idx = b
+                    break
+            if breaker_idx is None:
+                continue
+            breaker_low = float(lows[breaker_idx])
+            breaker_high = float(highs[breaker_idx])
+
+            # Bearish FVG في موجة الهبوط (MSS)
+            fvg_found = None
+            search_end = min(n, mss_idx + 3)
+            for f in range(max(2, sweep_idx + 2), search_end):
+                if highs[f] < lows[f - 2]:
+                    f_low = float(highs[f])
+                    f_high = float(lows[f - 2])
+                    o_low = max(f_low, breaker_low)
+                    o_high = min(f_high, breaker_high)
+                    if o_low <= o_high:
+                        fvg_found = (f, f_low, f_high, o_low, o_high)
+                        break
+
+            if fvg_found is None:
+                continue
+
+            fvg_idx, fvg_low, fvg_high, overlap_low, overlap_high = fvg_found
+
+            if np.max(closes[fvg_idx + 1 :]) > breaker_high * 1.003 if fvg_idx + 1 < n else False:
+                continue
+            if current_price > breaker_high * 1.002:
+                continue
+
+            touch_bounces = 0
+            in_zone = False
+            for t in range(fvg_idx + 1, n - 1):
+                if lows[t] <= overlap_high and highs[t] >= overlap_low:
+                    in_zone = True
+                elif in_zone and closes[t] < overlap_low * 0.999:
+                    touch_bounces += 1
+                    in_zone = False
+
+            if strict_first_test and touch_bounces >= 1:
+                continue
+
+            entry_price = (overlap_low + overlap_high) / 2.0 if use_midpoint_entry else overlap_low
+            stop_loss = max(breaker_high, sweep_high) if (sweep_high - entry_price) <= (breaker_high - entry_price) * 1.35 else breaker_high
+            stop_loss = stop_loss * 1.0015
+            if stop_loss <= entry_price:
+                continue
+
+            opposing_lows = [float(lows[l]) for l in swing_lows if l < pivot_idx and lows[l] < entry_price * 0.996]
+            nearest_liq = max(opposing_lows) if opposing_lows else float(min(lows[mss_idx], pivot_low * 0.995))
+            risk = stop_loss - entry_price
+            min_t1 = entry_price - 2.0 * risk
+            target_1 = min(nearest_liq, min_t1)
+
+            htf_liq = _htf_opposing_liquidity(htf_df, entry_price, "بيع")
+            target_2 = min(target_1 * 0.99, htf_liq) if htf_liq and htf_liq < target_1 else entry_price - 3.0 * risk
+            rr_ratio = round((entry_price - target_1) / risk, 2)
+
+            dist_pct = ((overlap_low - current_price) / entry_price) * 100
+            if overlap_low * 0.997 <= current_price <= overlap_high:
+                entry_state = "🎯 داخل منطقة التداخل الآن"
+            elif current_price < overlap_low and dist_pct <= 2.2:
+                entry_state = f"⏳ بانتظار الارتداد للاختبار (-{dist_pct:.2f}%)"
+            elif current_price < overlap_low:
+                entry_state = f"📉 بعيد عن المنطقة (-{dist_pct:.2f}%)"
+            else:
+                entry_state = "⚠️ عند الحد العلوي للمنطقة"
+
+            htf_ok, htf_note = check_htf_confluence(htf_df, overlap_high, "بيع")
+
+            score = 45
+            disp_pts = 20 if avg_body_ratio >= 0.62 else (14 if avg_body_ratio >= 0.50 else 8)
+            htf_pts = 20 if htf_ok else 0
+            first_test_pts = 15 if touch_bounces == 0 else 5
+            score += disp_pts + htf_pts + first_test_pts
+
+            best_setup = {
+                "direction": "بيع",
+                "current_price": current_price,
+                "sweep_level": prev_high,
+                "pivot_level": pivot_low,
+                "breaker_zone": (breaker_low, breaker_high),
+                "fvg_zone": (fvg_low, fvg_high),
+                "overlap_zone": (overlap_low, overlap_high),
+                "entry": entry_price,
+                "stop_loss": stop_loss,
+                "target_1": target_1,
+                "target_2": target_2,
+                "rr_ratio": rr_ratio,
+                "displacement_pct": round(avg_body_ratio * 100, 1),
+                "htf_ok": htf_ok,
+                "htf_note": htf_note,
+                "first_test": touch_bounces == 0,
+                "entry_state": entry_state,
+                "dist_pct": round(abs(dist_pct), 2),
+                "score": min(100, score),
+            }
+            break
+
+    return best_setup
+
+
+def scan_symbol(
+    symbol: str,
+    exec_tf: str,
+    htf_tf: str,
+    direction_mode: str,
+    use_midpoint_entry: bool,
+    strict_first_test: bool,
+) -> list[dict]:
+    df = fetch_ohlcv(symbol, exec_tf, period="15d" if exec_tf == "15m" else "7d")
+    if df.empty or len(df) < 40:
+        return []
+    htf_df = fetch_ohlcv(symbol, htf_tf, period="60d" if htf_tf == "4h" else "180d")
+
+    directions = ["شراء", "بيع"] if direction_mode == "شراء + بيع" else (["شراء"] if direction_mode == "شراء فقط" else ["بيع"])
+    found = []
+    for d in directions:
+        res = detect_unicorn_setup(
+            df=df,
+            htf_df=htf_df,
+            direction=d,
+            use_midpoint_entry=use_midpoint_entry,
+            strict_first_test=strict_first_test,
+        )
+        if res:
+            res["symbol"] = symbol
+            res["timeframe"] = exec_tf
+            found.append(res)
+    return found
+
+
+def update_active_trades_status() -> None:
+    df = load_trades()
+    if df.empty or "نشطة" not in df["status"].values:
+        return
+
+    changed = False
+    active_idxs = df[df["status"] == "نشطة"].index.tolist()
+    for idx in active_idxs:
+        sym = str(df.loc[idx, "symbol"])
+        direction = str(df.loc[idx, "direction"])
+        entry = float(df.loc[idx, "entry"])
+        sl = float(df.loc[idx, "stop_loss"])
+        t1 = float(df.loc[idx, "target_1"])
+        open_str = str(df.loc[idx, "open_time"])
+
+        bars = fetch_ohlcv(sym, "1m", period="5d")
+        if bars.empty:
+            continue
+
+        try:
+            open_dt = pd.to_datetime(open_str)
+            if bars.index.tz is not None:
+                open_dt = open_dt.tz_localize(bars.index.tz)
+            bars = bars[bars.index >= open_dt]
+        except Exception:
+            pass
+
+        if bars.empty:
+            continue
+
+        for _, row in bars.iterrows():
+            hi = float(row["High"])
+            lo = float(row["Low"])
+            if direction == "بيع":
+                if hi >= sl:
+                    pnl = ((entry - sl) / entry) * 100.0
+                    df.loc[idx, "status"] = "وقف خسارة ❌"
+                    df.loc[idx, "exit_price"] = sl
+                    df.loc[idx, "pnl_pct"] = round(pnl, 2)
+                    df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    changed = True
+                    break
+                elif lo <= t1:
+                    pnl = ((entry - t1) / entry) * 100.0
+                    df.loc[idx, "status"] = "هدف 1 ✅"
+                    df.loc[idx, "exit_price"] = t1
+                    df.loc[idx, "pnl_pct"] = round(pnl, 2)
+                    df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    changed = True
+                    break
+            else:
+                if lo <= sl:
+                    pnl = ((sl - entry) / entry) * 100.0
+                    df.loc[idx, "status"] = "وقف خسارة ❌"
+                    df.loc[idx, "exit_price"] = sl
+                    df.loc[idx, "pnl_pct"] = round(pnl, 2)
+                    df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    changed = True
+                    break
+                elif hi >= t1:
+                    pnl = ((t1 - entry) / entry) * 100.0
+                    df.loc[idx, "status"] = "هدف 1 ✅"
+                    df.loc[idx, "exit_price"] = t1
+                    df.loc[idx, "pnl_pct"] = round(pnl, 2)
+                    df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    changed = True
+                    break
+
+    if changed:
+        save_trades(df)
+
+
+# ==============================================================================
+# الشريط الجانبي (إعدادات نموذج اليونيكورن)
+# ==============================================================================
+US_STOCKS_DEFAULT = "NVDA, AAPL, TSLA, MSFT, AMZN, META, AMD, GOOGL, NFLX, AVGO, SPY, QQQ"
+CRYPTO_GOLD_DEFAULT = "BTC-USD, ETH-USD, SOL-USD, XRP-USD, GC=F, SI=F, NQ=F, ES=F"
+
+if "unicorn_market" not in st.session_state:
+    st.session_state["unicorn_market"] = "الأسهم الأمريكية"
+if "unicorn_tickers" not in st.session_state:
+    st.session_state["unicorn_tickers"] = US_STOCKS_DEFAULT
+
+with st.sidebar:
+    st.header("🦄 إعدادات نموذج اليونيكورن")
+
+    market_choice = st.radio(
+        "اختر السوق:",
+        ["الأسهم الأمريكية", "العملات الرقمية والذهب والمؤشرات"],
+        index=0 if st.session_state["unicorn_market"] == "الأسهم الأمريكية" else 1,
+    )
+    if market_choice != st.session_state["unicorn_market"]:
+        st.session_state["unicorn_market"] = market_choice
+        st.session_state["unicorn_tickers"] = (
+            US_STOCKS_DEFAULT if market_choice == "الأسهم الأمريكية" else CRYPTO_GOLD_DEFAULT
+        )
+        st.session_state.pop("unicorn_results", None)
+        st.rerun()
+
+    if market_choice == "العملات الرقمية والذهب والمؤشرات":
+        if st.button("🔥 جلب أعلى 5 عملات صعوداً (Binance)", use_container_width=True):
+            top5 = fetch_top_5_binance_gainers()
+            if top5:
+                curr = [t.strip().upper() for t in st.session_state["unicorn_tickers"].split(",") if t.strip()]
+                labels = []
+                for sym, pct in top5:
+                    if sym not in curr:
+                        curr.append(sym)
+                    labels.append(f"{sym} (+{pct}%)")
+                st.session_state["unicorn_tickers"] = ", ".join(curr)
+                st.session_state["unicorn_top5_msg"] = "تمت إضافة: " + " | ".join(labels)
+                st.session_state.pop("unicorn_results", None)
+                st.rerun()
+        if "unicorn_top5_msg" in st.session_state:
+            st.success(st.session_state["unicorn_top5_msg"])
+
+    tickers_input = st.text_area(
+        "الرموز المستهدفة (مفصولة بفاصلة):",
+        key="unicorn_tickers",
+        height=95,
+    )
+
+    exec_tf = st.selectbox("فريم الدخول (التنفيذ):", ["15m", "5m"], index=0)
+    htf_tf = st.selectbox("فريم التوافق الأعلى (HTF):", ["4h", "1d"], index=0)
+    direction_mode = st.selectbox("اتجاه الصفقات:", ["شراء + بيع", "شراء فقط", "بيع فقط"], index=0)
+
+    use_midpoint = st.checkbox("دخول 50% منتصف التداخل (بدلاً من بدايته)", value=False)
+    strict_first = st.checkbox("شرط الاختبار الأول فقط (استبعاد المناطق المختبرة)", value=True)
+    min_score = st.slider("الحد الأدنى لقوة النموذج (%):", 45, 95, 60, step=5)
+    auto_log = st.checkbox("تسجيل الصفقات الجديدة تلقائياً (A+ / B)", value=True)
+
+    run_scan_btn = st.button("🔍 فحص نموذج اليونيكورن الآن", type="primary", use_container_width=True)
+
+
+# ==============================================================================
+# التبويبات الرئيسية
+# ==============================================================================
+tab1, tab2, tab3 = st.tabs(["🦄 نتائج الفحص المباشر", "📓 سجل الصفقات والتتبع", "📊 الإحصائيات الأسبوعية (7 أيام)"])
+
+symbols = [s.strip().upper() for s in tickers_input.split(",") if s.strip()]
+
+if run_scan_btn or "unicorn_results" not in st.session_state:
+    with st.spinner("⏳ جاري فحص سحب السيولة + MSS + تداخل البريكر والفجوة..."):
+        results = []
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            futures = [
+                ex.submit(scan_symbol, sym, exec_tf, htf_tf, direction_mode, use_midpoint, strict_first)
+                for sym in symbols
+            ]
+            for fut in futures:
+                try:
+                    results.extend(fut.result())
+                except Exception:
+                    pass
+        results.sort(key=lambda x: x["score"], reverse=True)
+        st.session_state["unicorn_results"] = results
+
+        if auto_log:
+            for item in results:
+                if item["score"] >= 65:
+                    oz = f"{item['overlap_zone'][0]:.4f} - {item['overlap_zone'][1]:.4f}"
+                    add_trade(
+                        symbol=item["symbol"],
+                        direction=item["direction"],
+                        timeframe=item["timeframe"],
+                        overlap_zone=oz,
+                        htf_confluence=item["htf_note"],
+                        score=item["score"],
+                        entry=item["entry"],
+                        sl=item["stop_loss"],
+                        t1=item["target_1"],
+                        t2=item["target_2"],
+                        rr=item["rr_ratio"],
+                    )
+
+        update_active_trades_status()
+
+results = st.session_state.get("unicorn_results", [])
+filtered_results = [r for r in results if r["score"] >= min_score]
+
+with tab1:
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("الرموز المفحوصة", len(symbols))
+    c2.metric("نماذج اليونيكورن المكتملة", len(filtered_results))
+    buy_cnt = sum(1 for r in filtered_results if r["direction"] == "شراء")
+    sell_cnt = sum(1 for r in filtered_results if r["direction"] == "بيع")
+    c3.metric("فرص الشراء / البيع", f"{buy_cnt} 🟢 / {sell_cnt} 🔴")
+    best_sc = max([r["score"] for r in filtered_results], default=0)
+    c4.metric("أعلى تقييم", f"{best_sc}%")
+
+    if not filtered_results:
+        st.info("لم يتم رصد نموذج يونيكورن مكتمل (Sweep + MSS + تداخل Breaker و FVG) ضمن الإعدادات الحالية.")
+    else:
+        for r in filtered_results:
+            dir_pill = (
+                '<span class="pill-green">شراء (Bullish Unicorn)</span>'
+                if r["direction"] == "شراء"
+                else '<span class="pill-red">بيع (Bearish Unicorn)</span>'
+            )
+            grade = "A+" if r["score"] >= 80 else ("B" if r["score"] >= 65 else "C")
+            grade_pill = (
+                f'<span class="pill-purple">تقييم {r["score"]}% ({grade})</span>'
+                if r["score"] >= 80
+                else f'<span class="pill-gold">تقييم {r["score"]}% ({grade})</span>'
+            )
+            htf_pill = (
+                f'<span class="pill-green">✅ {htf_tf}: متوافق</span>'
+                if r["htf_ok"]
+                else f'<span class="pill-neutral">{htf_tf}: مستقل</span>'
+            )
+            first_pill = '<span class="pill-green">🔥 الاختبار الأول</span>' if r["first_test"] else '<span class="pill-neutral">مختبر</span>'
+
+            fmt = ".4f" if r["entry"] < 10 else ".2f"
+            o_lo, o_hi = r["overlap_zone"]
+            b_lo, b_hi = r["breaker_zone"]
+            f_lo, f_hi = r["fvg_zone"]
+
+            st.markdown(
+                f"""
+                <div class="unicorn-card">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+                        <strong style="font-size:1.1rem; color:#ffffff;">{r["symbol"]} ({r["timeframe"]}) — السعر: {r["current_price"]:{fmt}}</strong>
+                        <div>{dir_pill} {grade_pill} {htf_pill} {first_pill}</div>
+                    </div>
+                    <div style="font-size:0.92rem; color:#cbd5e1; line-height:1.8;">
+                        <b>حالة الدخول:</b> {r["entry_state"]}<br>
+                        <b>منطقة التداخل الذهبية (Breaker ∩ FVG):</b> <code>{o_lo:{fmt}} – {o_hi:{fmt}}</code>
+                        (البريكر: {b_lo:{fmt}}–{b_hi:{fmt}} | الفجوة: {f_lo:{fmt}}–{f_hi:{fmt}})<br>
+                        <b>سحب السيولة:</b> {r["sweep_level"]:{fmt}} | <b>كسر الهيكل (MSS):</b> {r["pivot_level"]:{fmt}} (قوة الانزياح: {r["displacement_pct"]}%)<br>
+                        <b>الأمر المعلق (Entry):</b> <code>{r["entry"]:{fmt}}</code> |
+                        <b>وقف الخسارة (SL):</b> <code>{r["stop_loss"]:{fmt}}</code> |
+                        <b>الهدف 1 (أقرب سيولة):</b> <code>{r["target_1"]:{fmt}}</code> |
+                        <b>الهدف 2 (HTF):</b> <code>{r["target_2"]:{fmt}}</code> |
+                        <b>العائد/المخاطرة:</b> <b>1:{r["rr_ratio"]}</b>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+with tab2:
+    col_a, col_b = st.columns([3, 1])
+    with col_b:
+        if st.button("🔄 تحديث حالة الصفقات الآن", use_container_width=True):
+            update_active_trades_status()
+            st.rerun()
+
+    trades_df = load_trades()
+    if trades_df.empty:
+        st.info("لا توجد صفقات مسجلة في سجل اليونيكورن بعد.")
+    else:
+        st.dataframe(trades_df.sort_values(by="id", ascending=False), use_container_width=True, hide_index=True)
+
+with tab3:
+    trades_df = load_trades()
+    if trades_df.empty:
+        st.info("لا توجد بيانات كافية للإحصائيات الأسبوعية بعد.")
+    else:
+        trades_df["open_dt"] = pd.to_datetime(trades_df["open_time"], errors="coerce")
+        cutoff = datetime.now() - timedelta(days=7)
+        week_df = trades_df[trades_df["open_dt"] >= cutoff]
+        closed_w = week_df[week_df["status"] != "نشطة"]
+        wins_w = closed_w[closed_w["status"].str.contains("✅", na=False)]
+        win_rate = (len(wins_w) / len(closed_w) * 100.0) if len(closed_w) > 0 else 0.0
+        total_pnl = float(closed_w["pnl_pct"].sum()) if len(closed_w) > 0 else 0.0
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("صفقات الأسبوع", len(week_df))
+        m2.metric("الصفقات المغلقة", len(closed_w))
+        m3.metric("نسبة النجاح (Win Rate)", f"{win_rate:.1f}%")
+        m4.metric("صافي العائد (%)", f"{total_pnl:+.2f}%")
