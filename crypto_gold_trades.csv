@@ -1,1 +1,2 @@
-id,symbol,open_time,close_time,ob_zone,score,entry,stop_loss,target_1,target_2,exit_price,status,pnl_pct,notes
+﻿id,symbol,open_time,close_time,ob_zone,score,entry,stop_loss,target_1,target_2,exit_price,status,pnl_pct,notes
+1796751235356,GC=F,2026-12-08 17:33,,3453.80 - 3558.80,70,3801.4,3446.89,4510.42,4864.93,,نشطة,0.0,
