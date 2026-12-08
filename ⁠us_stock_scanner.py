@@ -126,21 +126,110 @@ st.markdown(
 st.title("📈 منصة الأسهم الأمريكية (قياس النجاح الأسبوعي + MSS)")
 
 
+import base64
+import io
+import json
+import urllib.request
+
+GITHUB_REPO_DEFAULT = "alialbreke11-droid/us-stock-scanner"
+
+
+def _get_gh_config():
+    try:
+        token = st.secrets.get("GITHUB_TOKEN", "")
+        repo = st.secrets.get("GITHUB_REPO", GITHUB_REPO_DEFAULT)
+        return str(token).strip(), str(repo).strip()
+    except Exception:
+        return "", GITHUB_REPO_DEFAULT
+
+
+def _gh_read_csv(filename: str) -> tuple[pd.DataFrame | None, str | None]:
+    token, repo = _get_gh_config()
+    if not token:
+        return None, None
+    url = f"https://api.github.com/repos/{repo}/contents/{filename}"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "Streamlit-Scanner",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = base64.b64decode(data["content"]).decode("utf-8-sig")
+        return pd.read_csv(io.StringIO(content)), data.get("sha")
+    except Exception:
+        return None, None
+
+
+def _gh_write_csv(df: pd.DataFrame, filename: str) -> None:
+    token, repo = _get_gh_config()
+    if not token:
+        return
+    url = f"https://api.github.com/repos/{repo}/contents/{filename}"
+    sha = None
+    try:
+        req_get = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "Streamlit-Scanner",
+            },
+        )
+        with urllib.request.urlopen(req_get, timeout=6) as resp:
+            sha = json.loads(resp.read().decode("utf-8")).get("sha")
+    except Exception:
+        pass
+
+    csv_b64 = base64.b64encode(df.to_csv(index=False).encode("utf-8-sig")).decode("ascii")
+    payload = {"message": f"Update {filename}", "content": csv_b64, "branch": "main"}
+    if sha:
+        payload["sha"] = sha
+    try:
+        req_put = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            method="PUT",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
+                "User-Agent": "Streamlit-Scanner",
+            },
+        )
+        urllib.request.urlopen(req_put, timeout=8).close()
+    except Exception:
+        pass
+
+
 def load_trades() -> pd.DataFrame:
-    if os.path.exists(TRADES_FILE):
+    df, _ = _gh_read_csv(TRADES_FILE)
+    if df is None and os.path.exists(TRADES_FILE):
         try:
             df = pd.read_csv(TRADES_FILE)
-            for col in TRADE_COLUMNS:
-                if col not in df.columns:
-                    df[col] = ""
-            return df[TRADE_COLUMNS]
         except Exception:
-            pass
-    return pd.DataFrame(columns=TRADE_COLUMNS)
+            df = None
+    if df is None:
+        return pd.DataFrame(columns=TRADE_COLUMNS)
+    for col in TRADE_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    for col in ("symbol", "open_time", "close_time", "ob_zone", "status", "notes"):
+        if col in df.columns:
+            df[col] = df[col].fillna("").astype(str)
+    for col in ("entry", "stop_loss", "target_1", "target_2", "exit_price", "pnl_pct"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
+    return df[TRADE_COLUMNS]
 
 
 def save_trades(df: pd.DataFrame) -> None:
     df.to_csv(TRADES_FILE, index=False)
+    _gh_write_csv(df, TRADES_FILE)
 
 
 def add_trade(symbol: str, ob_zone: str, score: int, entry: float, stop_loss: float, t1: float, t2: float) -> None:
@@ -191,6 +280,11 @@ with st.sidebar:
 
     auto_open_trades = st.checkbox("تسجيل الصفقات المطابقة تلقائياً", value=True)
     auto_refresh = st.checkbox("تحديث تلقائي كل 60 ثانية", value=False)
+    _tok, _ = _get_gh_config()
+    if _tok:
+        st.success("🟢 الحفظ الدائم في GitHub مفعّل")
+    else:
+        st.warning("🟡 الحفظ مؤقت — أضف GITHUB_TOKEN في Secrets")
     run_scan = st.button("🔍 تحديث وفحص الآن", type="primary", use_container_width=True)
 
 
