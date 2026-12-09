@@ -1189,40 +1189,31 @@ def update_active_trades_status() -> None:
         for _, row in bars.iterrows():
             hi = float(row["High"])
             lo = float(row["Low"])
+            hit = None
             if direction == "بيع":
                 if hi >= sl:
-                    pnl = ((entry - sl) / entry) * 100.0
-                    df.loc[idx, "status"] = "وقف خسارة ❌"
-                    df.loc[idx, "exit_price"] = sl
-                    df.loc[idx, "pnl_pct"] = round(pnl, 2)
-                    df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                    changed = True
-                    break
+                    hit = ("وقف خسارة ❌", sl, ((entry - sl) / entry) * 100.0)
                 elif lo <= t1:
-                    pnl = ((entry - t1) / entry) * 100.0
-                    df.loc[idx, "status"] = "هدف 1 ✅"
-                    df.loc[idx, "exit_price"] = t1
-                    df.loc[idx, "pnl_pct"] = round(pnl, 2)
-                    df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                    changed = True
-                    break
+                    hit = ("هدف 1 ✅", t1, ((entry - t1) / entry) * 100.0)
             else:
                 if lo <= sl:
-                    pnl = ((sl - entry) / entry) * 100.0
-                    df.loc[idx, "status"] = "وقف خسارة ❌"
-                    df.loc[idx, "exit_price"] = sl
-                    df.loc[idx, "pnl_pct"] = round(pnl, 2)
-                    df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                    changed = True
-                    break
+                    hit = ("وقف خسارة ❌", sl, ((sl - entry) / entry) * 100.0)
                 elif hi >= t1:
-                    pnl = ((t1 - entry) / entry) * 100.0
-                    df.loc[idx, "status"] = "هدف 1 ✅"
-                    df.loc[idx, "exit_price"] = t1
-                    df.loc[idx, "pnl_pct"] = round(pnl, 2)
-                    df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                    changed = True
-                    break
+                    hit = ("هدف 1 ✅", t1, ((t1 - entry) / entry) * 100.0)
+            if hit:
+                st_lbl, ex_p, pnl = hit
+                df.loc[idx, "status"] = st_lbl
+                df.loc[idx, "exit_price"] = ex_p
+                df.loc[idx, "pnl_pct"] = round(pnl, 2)
+                df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                changed = True
+                fmt = ".4f" if ex_p < 10 else ".2f"
+                send_telegram_message(
+                    f"🦄 <b>CARLOS | Unicorn Terminal</b>\n"
+                    f"🔔 تحديث صفقة <b>{sym}</b> ({direction})\n"
+                    f"الحالة: <b>{st_lbl}</b> عند <code>{ex_p:{fmt}}</code> | العائد: <b>{pnl:+.2f}%</b>"
+                )
+                break
 
     if changed:
         save_trades(df)
