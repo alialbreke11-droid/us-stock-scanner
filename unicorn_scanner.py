@@ -17,7 +17,7 @@ import yfinance as yf
 # إعداد الصفحة والتصميم الداكن المتوافق مع الجوال (RTL آمن)
 # ==============================================================================
 st.set_page_config(
-    page_title="ماسح نموذج اليونيكورن (Unicorn: Sweep + MSS + Breaker + FVG)",
+    page_title="CARLOS | Unicorn Terminal",
     page_icon="🦄",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -152,7 +152,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("🦄 ماسح نموذج اليونيكورن (Sweep + MSS + Breaker + FVG)")
+st.title("🦄 CARLOS | Unicorn Terminal")
 
 
 # ==============================================================================
@@ -384,7 +384,7 @@ def format_unicorn_telegram_alert(item: dict, regime: dict | None = None) -> str
     if regime:
         regime_line = f"\n🧭 حالة السوق: {regime['verdict']} ({regime['buy_pct']}%) | GEX: {regime['gex']['label']}"
     return (
-        f"🦄 <b>إشارة نموذج اليونيكورن</b>\n"
+        f"🦄 <b>CARLOS | Unicorn Terminal</b>\n"
         f"📌 <b>{item['symbol']}</b> ({item['timeframe']}) — {dir_icon}\n"
         f"⭐ التقييم: <b>{item['score']}% ({grade})</b> | {item['entry_state']}\n"
         f"🎯 منطقة التداخل: <code>{o_lo:{fmt}} – {o_hi:{fmt}}</code>\n"
