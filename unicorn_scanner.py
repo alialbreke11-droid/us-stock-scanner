@@ -1231,7 +1231,7 @@ def update_active_trades_status() -> None:
 # ==============================================================================
 # الشريط الجانبي (إعدادات نموذج اليونيكورن)
 # ==============================================================================
-US_STOCKS_DEFAULT = "NVDA, AAPL, TSLA, MSFT, AMZN, META, AMD, SPY"
+US_STOCKS_DEFAULT = "NVDA, AAPL, TSLA, MSFT, AMZN, META, GOOGL, CRWD, RDDT, XOM, ARM, FSLR, ANET, AVGO, LOW, SBUX, DLTR, CVX, SPCX, ADBE, SNDX, MRVL, KLAC, AEM, ZM, NUE, APD, QCOM, SHOP, ABNB, LYFT, SNOW, DOCU, CSCO, INTC"
 FUTURES_DEFAULT = "ES=F, NQ=F, CL=F, YM=F, GC=F, BTC-USD, ETH-USD"
 CRYPTO_GOLD_DEFAULT = "BTC-USD, ETH-USD, SOL-USD, XRP-USD, GC=F, SI=F, NQ=F, ES=F"
 
@@ -1328,7 +1328,7 @@ if run_scan_btn or top_btn or "unicorn_results" not in st.session_state:
     with tab1:
         with st.spinner("⏳ جاري فحص سحب السيولة + MSS + تداخل البريكر والفجوة..."):
             results = []
-            with ThreadPoolExecutor(max_workers=6) as ex:
+            with ThreadPoolExecutor(max_workers=8) as ex:
                 futures = [
                     ex.submit(scan_symbol, sym, exec_tf, htf_tf, direction_mode, use_midpoint, strict_first)
                     for sym in symbols
