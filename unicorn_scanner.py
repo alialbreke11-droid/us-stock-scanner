@@ -519,33 +519,51 @@ def fetch_ohlcv(symbol: str, interval: str, period: str = "10d") -> pd.DataFrame
         return pd.DataFrame()
 
 
-def fetch_top_5_binance_gainers() -> list[tuple[str, float]]:
-    stablecoins = {"USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "BUSDUSDT", "USDPUSDT", "DAIUSDT", "EURUSDT"}
-    endpoints = [
-        "https://data-api.binance.vision/api/v3/ticker/24hr",
-        "https://api.binance.com/api/v3/ticker/24hr",
-    ]
-    for url in endpoints:
+def fetch_top_5_us_stock_gainers() -> list[tuple[str, float]]:
+    # 1. Alpaca Movers Screener (باستخدام مفاتيح Alpaca المفعلة)
+    key, sec = _get_alpaca_config()
+    if key and sec:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            url = "https://data.alpaca.markets/v1beta1/screener/stocks/movers?top=15"
+            req = urllib.request.Request(
+                url,
+                headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": sec, "User-Agent": "Carlos-Terminal"},
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            candidates = []
-            for item in data:
-                sym = item.get("symbol", "")
-                if not sym.endswith("USDT") or sym in stablecoins:
-                    continue
-                if any(x in sym for x in ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")):
-                    continue
-                quote_vol = float(item.get("quoteVolume", 0) or 0)
-                pct = float(item.get("priceChangePercent", 0) or 0)
-                if quote_vol >= 10_000_000 and pct > 0:
-                    candidates.append((sym.replace("USDT", "-USD"), round(pct, 2)))
-            candidates.sort(key=lambda x: x[1], reverse=True)
-            return candidates[:5]
+            out = []
+            for item in data.get("gainers", []):
+                sym = str(item.get("symbol", "")).strip().upper()
+                price = float(item.get("price", 0) or 0)
+                pct = float(item.get("percent_change", 0) or 0)
+                if sym and sym.isalpha() and price >= 5.0 and pct > 0:
+                    out.append((sym, round(pct, 2)))
+                if len(out) >= 5:
+                    break
+            if out:
+                return out
         except Exception:
-            continue
-    return []
+            pass
+
+    # 2. Yahoo Finance Day Gainers Fallback
+    try:
+        url = "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?scrIds=day_gainers&count=15"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        quotes = data.get("finance", {}).get("result", [{}])[0].get("quotes", [])
+        out = []
+        for q in quotes:
+            sym = str(q.get("symbol", "")).strip().upper()
+            price = float(q.get("regularMarketPrice", 0) or 0)
+            pct = float(q.get("regularMarketChangePercent", 0) or 0)
+            if sym and sym.isalpha() and price >= 5.0 and pct > 0:
+                out.append((sym, round(pct, 2)))
+            if len(out) >= 5:
+                break
+        return out
+    except Exception:
+        return []
 
 
 # ==============================================================================
@@ -1257,9 +1275,9 @@ with st.sidebar:
         st.session_state.pop("unicorn_results", None)
         st.rerun()
 
-    if market_choice == "العملات الرقمية والذهب والمؤشرات":
-        if st.button("🔥 جلب أعلى 5 عملات صعوداً (Binance)", use_container_width=True):
-            top5 = fetch_top_5_binance_gainers()
+    if market_choice == "الأسهم الأمريكية":
+        if st.button("🔥 جلب أعلى 5 أسهم أمريكية صعوداً", use_container_width=True):
+            top5 = fetch_top_5_us_stock_gainers()
             if top5:
                 curr = [t.strip().upper() for t in st.session_state["unicorn_tickers"].split(",") if t.strip()]
                 labels = []
@@ -1271,6 +1289,8 @@ with st.sidebar:
                 st.session_state["unicorn_top5_msg"] = "تمت إضافة: " + " | ".join(labels)
                 st.session_state.pop("unicorn_results", None)
                 st.rerun()
+            else:
+                st.warning("تعذر جلب الأسهم الصاعدة حالياً، حاول أثناء ساعات التداول.")
         if "unicorn_top5_msg" in st.session_state:
             st.success(st.session_state["unicorn_top5_msg"])
 
