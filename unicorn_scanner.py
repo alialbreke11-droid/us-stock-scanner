@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import math
 import os
 import time
 import urllib.request
@@ -880,6 +881,163 @@ def scan_symbol(
     return found
 
 
+# ==============================================================================
+# حالة السوق العامة (SPY + QQQ + VIX + القاما التقديري GEX)
+# ==============================================================================
+def _bs_gamma(spot: float, strike: float, t_years: float, iv: float) -> float:
+    if spot <= 0 or strike <= 0 or t_years <= 0 or iv <= 0:
+        return 0.0
+    try:
+        sqrt_t = math.sqrt(t_years)
+        d1 = (math.log(spot / strike) + 0.5 * (iv ** 2) * t_years) / (iv * sqrt_t)
+        nd1 = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
+        return nd1 / (spot * iv * sqrt_t)
+    except Exception:
+        return 0.0
+
+
+def _compute_spy_gex(spot: float) -> dict:
+    res = {"available": False, "net_gex_m": 0.0, "label": "غير متاح", "call_wall": None, "put_wall": None}
+    if spot <= 0:
+        return res
+    try:
+        tk = yf.Ticker("SPY")
+        exps = tk.options
+        if not exps:
+            return res
+        now_dt = datetime.utcnow()
+        net_gex = 0.0
+        call_scores = {}
+        put_scores = {}
+
+        for exp_str in exps[:2]:
+            exp_dt = datetime.strptime(exp_str, "%Y-%m-%d")
+            dte = max((exp_dt - now_dt).total_seconds() / 86400.0, 0.5)
+            t_years = dte / 365.0
+            chain = tk.option_chain(exp_str)
+
+            for _, row in chain.calls.iterrows():
+                k = float(row.get("strike", 0) or 0)
+                oi = float(row.get("openInterest", 0) or 0)
+                iv = float(row.get("impliedVolatility", 0) or 0)
+                if oi <= 0 or iv <= 0 or abs(k - spot) / spot > 0.08:
+                    continue
+                g = _bs_gamma(spot, k, t_years, iv)
+                gex_val = oi * g * 100.0 * (spot ** 2) * 0.01
+                net_gex += gex_val
+                call_scores[k] = call_scores.get(k, 0.0) + gex_val
+
+            for _, row in chain.puts.iterrows():
+                k = float(row.get("strike", 0) or 0)
+                oi = float(row.get("openInterest", 0) or 0)
+                iv = float(row.get("impliedVolatility", 0) or 0)
+                if oi <= 0 or iv <= 0 or abs(k - spot) / spot > 0.08:
+                    continue
+                g = _bs_gamma(spot, k, t_years, iv)
+                gex_val = oi * g * 100.0 * (spot ** 2) * 0.01
+                net_gex -= gex_val
+                put_scores[k] = put_scores.get(k, 0.0) + gex_val
+
+        net_m = net_gex / 1_000_000.0
+        call_wall = max(call_scores, key=call_scores.get) if call_scores else None
+        put_wall = max(put_scores, key=put_scores.get) if put_scores else None
+        res["available"] = bool(call_scores or put_scores)
+        res["net_gex_m"] = round(net_m, 1)
+        res["call_wall"] = call_wall
+        res["put_wall"] = put_wall
+        res["label"] = f"موجب ({net_m:+.1f}M)" if net_m >= 0 else f"سالب ({net_m:+.1f}M)"
+        return res
+    except Exception:
+        return res
+
+
+def _index_trend_score(df: pd.DataFrame) -> tuple[float, float, str]:
+    if df is None or len(df) < 55:
+        return 0.0, 15.0, "غير متاح"
+    close = df["Close"]
+    price = float(close.iloc[-1])
+    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50 = float(close.ewm(span=50, adjust=False).mean().iloc[-1])
+    pts = 0.0
+    if price > ema20:
+        pts += 15.0
+    if ema20 > ema50:
+        pts += 15.0
+    if pts == 30.0:
+        lbl = "صاعد"
+    elif pts == 15.0:
+        lbl = "متذبذب"
+    else:
+        lbl = "هابط"
+    return price, pts, lbl
+
+
+def compute_market_regime() -> dict:
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_spy = ex.submit(fetch_ohlcv, "SPY", "1h", "30d")
+        f_qqq = ex.submit(fetch_ohlcv, "QQQ", "1h", "30d")
+        f_vix = ex.submit(fetch_ohlcv, "^VIX", "1d", "10d")
+        spy_df = f_spy.result()
+        qqq_df = f_qqq.result()
+        vix_df = f_vix.result()
+
+    spy_price, spy_pts, spy_lbl = _index_trend_score(spy_df)
+    qqq_price, qqq_pts, qqq_lbl = _index_trend_score(qqq_df)
+
+    vix_val = 0.0
+    vix_chg = 0.0
+    vix_pts = 12.5
+    vix_lbl = "غير متاح"
+    if vix_df is not None and len(vix_df) >= 2:
+        vix_val = float(vix_df["Close"].iloc[-1])
+        prev_vix = float(vix_df["Close"].iloc[-2])
+        vix_chg = ((vix_val - prev_vix) / max(prev_vix, 1e-9)) * 100.0
+        if vix_val < 16:
+            vix_pts = 25.0
+        elif vix_val < 20:
+            vix_pts = 18.0
+        elif vix_val < 25:
+            vix_pts = 10.0
+        else:
+            vix_pts = 3.0
+        if vix_chg >= 3.0:
+            vix_pts = max(0.0, vix_pts - 5.0)
+        elif vix_chg <= -2.0:
+            vix_pts = min(25.0, vix_pts + 3.0)
+        vix_lbl = f"{vix_val:.2f} ({vix_chg:+.1f}%)"
+
+    gex_info = _compute_spy_gex(spy_price)
+    if gex_info["available"]:
+        gex_pts = 15.0 if gex_info["net_gex_m"] >= 0 else 4.0
+        buy_pct = int(round(spy_pts + qqq_pts + vix_pts + gex_pts))
+    else:
+        raw = spy_pts + qqq_pts + vix_pts
+        buy_pct = int(round((raw / 85.0) * 100.0))
+
+    buy_pct = max(0, min(100, buy_pct))
+    if buy_pct >= 65:
+        verdict = "شراء (Risk-On)"
+        verdict_cls = "pill-green"
+    elif buy_pct >= 40:
+        verdict = "محايد (حذر)"
+        verdict_cls = "pill-gold"
+    else:
+        verdict = "بيع (Risk-Off)"
+        verdict_cls = "pill-red"
+
+    return {
+        "verdict": verdict,
+        "verdict_cls": verdict_cls,
+        "buy_pct": buy_pct,
+        "spy_price": spy_price,
+        "spy_lbl": spy_lbl,
+        "qqq_price": qqq_price,
+        "qqq_lbl": qqq_lbl,
+        "vix_lbl": vix_lbl,
+        "gex": gex_info,
+    }
+
+
 def update_active_trades_status() -> None:
     df = load_trades()
     if df.empty or "نشطة" not in df["status"].values:
@@ -1065,13 +1223,38 @@ if run_scan_btn or top_btn or "unicorn_results" not in st.session_state:
                             rr=item["rr_ratio"],
                         )
 
-            update_active_trades_status()
+            st.session_state["unicorn_market_regime"] = compute_market_regime()
+        update_active_trades_status()
 
 
 results = st.session_state.get("unicorn_results", [])
 filtered_results = [r for r in results if r["score"] >= min_score]
 
 with tab1:
+    regime = st.session_state.get("unicorn_market_regime")
+    if regime:
+        gex = regime["gex"]
+        walls_txt = ""
+        if gex.get("call_wall") and gex.get("put_wall"):
+            walls_txt = f" | Put Wall: {gex['put_wall']:.0f} / Call Wall: {gex['call_wall']:.0f}"
+        st.markdown(
+            f"""
+            <div class="unicorn-card" style="border-color:#334155;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+                    <strong style="font-size:1.05rem; color:#ffffff;">🧭 حالة السوق العامة (توقّع الاتجاه): <span class="{regime['verdict_cls']}">{regime['verdict']}</span></strong>
+                    <span class="pill-purple">نسبة الترجيح الشرائي: {regime['buy_pct']}%</span>
+                </div>
+                <div style="font-size:0.9rem; color:#cbd5e1; line-height:1.7;">
+                    <b>SPY:</b> {regime['spy_price']:.2f} ({regime['spy_lbl']}) &nbsp;|&nbsp;
+                    <b>QQQ:</b> {regime['qqq_price']:.2f} ({regime['qqq_lbl']}) &nbsp;|&nbsp;
+                    <b>VIX:</b> {regime['vix_lbl']} &nbsp;|&nbsp;
+                    <b>القاما التقديري (SPY GEX):</b> {gex['label']}{walls_txt}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("الرموز المفحوصة", len(symbols))
     c2.metric("نماذج اليونيكورن المكتملة", len(filtered_results))
