@@ -34,9 +34,7 @@ TRADE_COLUMNS = [
 ]
 
 WATCHLIST = [
-    "NVDA", "AAPL", "TSLA", "MSFT", "AMZN", "META", "AMD", "SPY",
-    "ES=F", "NQ=F", "CL=F", "YM=F", "GC=F",
-    "BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD",
+    "NVDA", "AAPL", "TSLA", "MSFT", "AMZN", "META", "GOOGL", "CRWD", "RDDT", "XOM", "ARM", "FSLR", "ANET", "AVGO", "LOW", "SBUX", "DLTR", "CVX", "SPCX", "ADBE", "SNDX", "MRVL", "KLAC", "AEM", "ZM", "NUE", "APD", "QCOM", "SHOP", "ABNB", "LYFT", "SNOW", "DOCU", "CSCO", "INTC", "AMD", "SPY", "ES=F", "NQ=F", "CL=F", "YM=F", "GC=F", "BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD",
 ]
 
 EXEC_TF = "15m"
@@ -507,7 +505,7 @@ def main() -> None:
                 out.append(r)
         return out
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=8) as ex:
         for res_list in ex.map(_scan_one, WATCHLIST):
             for item in res_list:
                 oz = f"{item['overlap_zone'][0]:.4f} - {item['overlap_zone'][1]:.4f}"
