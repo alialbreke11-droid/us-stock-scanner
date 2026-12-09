@@ -74,7 +74,7 @@ def format_alert(item: dict, regime: dict | None) -> str:
     if regime:
         regime_line = f"\n🧭 حالة السوق: {regime['verdict']} ({regime['buy_pct']}%) | GEX: {regime['gex']['label']}"
     return (
-        f"🦄 <b>CARLOS | Unicorn Terminal</b> (تنبيه تلقائي)\n"
+        f"🫆 <b>CARLOS TERMINAL</b> (تنبيه تلقائي)\n"
         f"📌 <b>{item['symbol']}</b> ({item['timeframe']}) — {dir_icon}\n"
         f"⭐ التقييم: <b>{item['score']}% ({grade})</b> | {item['entry_state']}\n"
         f"🎯 منطقة التداخل: <code>{o_lo:{fmt}} – {o_hi:{fmt}}</code>\n"
