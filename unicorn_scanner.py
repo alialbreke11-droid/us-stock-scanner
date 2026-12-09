@@ -4,6 +4,7 @@ import json
 import math
 import os
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -344,10 +345,10 @@ def _get_telegram_config() -> tuple[str, str]:
         return "", ""
 
 
-def send_telegram_message(text: str) -> bool:
+def send_telegram_message_detail(text: str) -> tuple[bool, str]:
     bot_token, chat_id = _get_telegram_config()
     if not bot_token or not chat_id:
-        return False
+        return False, "TELEGRAM_BOT_TOKEN أو TELEGRAM_CHAT_ID فارغ في Secrets"
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     try:
@@ -357,10 +358,21 @@ def send_telegram_message(text: str) -> bool:
             method="POST",
             headers={"Content-Type": "application/json", "User-Agent": "Streamlit-Unicorn-Scanner"},
         )
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return (resp.status == 200), f"HTTP {resp.status}"
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8")
+        except Exception:
+            body = str(e)
+        return False, f"HTTP {e.code}: {body}"
+    except Exception as e:
+        return False, str(e)
+
+
+def send_telegram_message(text: str) -> bool:
+    ok, _ = send_telegram_message_detail(text)
+    return ok
 
 
 def format_unicorn_telegram_alert(item: dict, regime: dict | None = None) -> str:
@@ -1291,11 +1303,11 @@ with st.sidebar:
     if _tg_tok and _tg_cid:
         st.success("✈️ بوت التلغرام متصل")
         if st.button("🔔 إرسال تنبيه تجريبي للتلغرام", use_container_width=True):
-            ok = send_telegram_message("🦄 <b>اختبار ناجح!</b>\nتم ربط شاشة نموذج اليونيكورن ببوت التلغرام بنجاح.")
+            ok, detail = send_telegram_message_detail("🦄 <b>اختبار ناجح!</b>\nتم ربط شاشة نموذج اليونيكورن ببوت التلغرام بنجاح.")
             if ok:
-                st.success("تم إرسال الرسالة التجريبية!")
+                st.success("تم إرسال الرسالة التجريبية بنجاح!")
             else:
-                st.error("تعذر الإرسال، تأكد من Token و Chat ID ومن ضغط Start داخل البوت.")
+                st.error(f"تعذر الإرسال: {detail}")
     else:
         st.caption("✈️ لتفعيل التلغرام أضف TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID في Secrets")
 
