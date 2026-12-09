@@ -1286,6 +1286,27 @@ with tab1:
             )
             first_pill = '<span class="pill-green">🔥 الاختبار الأول</span>' if r["first_test"] else '<span class="pill-neutral">مختبر</span>'
 
+            ideal_pill = ""
+            card_border = "#1e293b"
+            if regime and regime["gex"].get("available"):
+                gex_val = regime["gex"].get("net_gex_m", 0)
+                if gex_val >= 0:
+                    dir_aligned = (
+                        (r["direction"] == "شراء" and regime["buy_pct"] >= 55)
+                        or (r["direction"] == "بيع" and regime["buy_pct"] <= 45)
+                    )
+                    if dir_aligned and r["score"] >= 70:
+                        ideal_pill = '<span class="pill-green" style="border: 1px solid #34d399;">✨ دخول مثالي (GEX+ متوافق)</span>'
+                        card_border = "#10b981"
+                    else:
+                        ideal_pill = '<span class="pill-green">🛡️ GEX+ مستقر</span>'
+                else:
+                    if r["direction"] == "بيع" and regime["buy_pct"] <= 45 and r["score"] >= 70:
+                        ideal_pill = '<span class="pill-red" style="border: 1px solid #f87171;">🔥 بيع مثالي (GEX- متسارع)</span>'
+                        card_border = "#ef4444"
+                    else:
+                        ideal_pill = '<span class="pill-gold">⚡ GEX- تقلب عالٍ</span>'
+
             fmt = ".4f" if r["entry"] < 10 else ".2f"
             o_lo, o_hi = r["overlap_zone"]
             b_lo, b_hi = r["breaker_zone"]
@@ -1293,10 +1314,10 @@ with tab1:
 
             st.markdown(
                 f"""
-                <div class="unicorn-card">
+                <div class="unicorn-card" style="border-color:{card_border};">
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
                         <strong style="font-size:1.1rem; color:#ffffff;">{r["symbol"]} ({r["timeframe"]}) — السعر: {r["current_price"]:{fmt}}</strong>
-                        <div>{dir_pill} {grade_pill} {htf_pill} {first_pill}</div>
+                        <div>{dir_pill} {grade_pill} {htf_pill} {first_pill} {ideal_pill}</div>
                     </div>
                     <div style="font-size:0.92rem; color:#cbd5e1; line-height:1.8;">
                         <b>حالة الدخول:</b> {r["entry_state"]}<br>
