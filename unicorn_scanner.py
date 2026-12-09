@@ -377,7 +377,7 @@ def send_telegram_message(text: str) -> bool:
 
 def format_unicorn_telegram_alert(item: dict, regime: dict | None = None) -> str:
     fmt = ".4f" if item["entry"] < 10 else ".2f"
-    o_lo, o_hi = item["overlap_zone"]
+    cur_p = item.get("current_price", item["entry"])
     dir_icon = "🟢 شراء (Bullish Unicorn)" if item["direction"] == "شراء" else "🔴 بيع (Bearish Unicorn)"
     grade = "A+" if item["score"] >= 80 else ("B" if item["score"] >= 65 else "C")
     regime_line = ""
@@ -386,8 +386,8 @@ def format_unicorn_telegram_alert(item: dict, regime: dict | None = None) -> str
     return (
         f"🫆 <b>CARLOS TERMINAL</b>\n"
         f"📌 <b>{item['symbol']}</b> ({item['timeframe']}) — {dir_icon}\n"
+        f"💵 السعر الآن: <code>{cur_p:{fmt}}</code>\n"
         f"⭐ التقييم: <b>{item['score']}% ({grade})</b> | {item['entry_state']}\n"
-        f"🎯 منطقة التداخل: <code>{o_lo:{fmt}} – {o_hi:{fmt}}</code>\n"
         f"📥 الدخول (Entry): <code>{item['entry']:{fmt}}</code>\n"
         f"🛑 الوقف (SL): <code>{item['stop_loss']:{fmt}}</code>\n"
         f"✅ هدف 1: <code>{item['target_1']:{fmt}}</code> | هدف 2: <code>{item['target_2']:{fmt}}</code>\n"
@@ -421,7 +421,7 @@ def _fetch_alpaca_bars(symbol: str, interval: str, days_back: int = 20, limit: i
     start_iso = (datetime.utcnow() - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
     url = (
         f"https://data.alpaca.markets/v2/stocks/{symbol.upper().strip()}/bars"
-        f"?timeframe={a_tf}&start={start_iso}&limit={limit}&feed=iex&adjustment=raw&sort=asc"
+        f"?timeframe={a_tf}&start={start_iso}&limit={limit}&feed=iex&adjustment=raw&sort=desc"
     )
     try:
         req = urllib.request.Request(
@@ -442,7 +442,7 @@ def _fetch_alpaca_bars(symbol: str, interval: str, days_back: int = 20, limit: i
         df = df.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
         for col in ("Open", "High", "Low", "Close", "Volume"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
-        return df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+        return df[["Open", "High", "Low", "Close", "Volume"]].dropna().iloc[::-1]
     except Exception:
         return pd.DataFrame()
 
