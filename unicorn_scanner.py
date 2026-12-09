@@ -17,8 +17,8 @@ import yfinance as yf
 # إعداد الصفحة والتصميم الداكن المتوافق مع الجوال (RTL آمن)
 # ==============================================================================
 st.set_page_config(
-    page_title="CARLOS | Unicorn Terminal",
-    page_icon="🦄",
+    page_title="CARLOS TERMINAL",
+    page_icon="🫆",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -152,7 +152,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("🦄 CARLOS | Unicorn Terminal")
+st.title("🫆 CARLOS TERMINAL")
 
 
 # ==============================================================================
@@ -384,7 +384,7 @@ def format_unicorn_telegram_alert(item: dict, regime: dict | None = None) -> str
     if regime:
         regime_line = f"\n🧭 حالة السوق: {regime['verdict']} ({regime['buy_pct']}%) | GEX: {regime['gex']['label']}"
     return (
-        f"🦄 <b>CARLOS | Unicorn Terminal</b>\n"
+        f"🫆 <b>CARLOS TERMINAL</b>\n"
         f"📌 <b>{item['symbol']}</b> ({item['timeframe']}) — {dir_icon}\n"
         f"⭐ التقييم: <b>{item['score']}% ({grade})</b> | {item['entry_state']}\n"
         f"🎯 منطقة التداخل: <code>{o_lo:{fmt}} – {o_hi:{fmt}}</code>\n"
@@ -1209,7 +1209,7 @@ def update_active_trades_status() -> None:
                 changed = True
                 fmt = ".4f" if ex_p < 10 else ".2f"
                 send_telegram_message(
-                    f"🦄 <b>CARLOS | Unicorn Terminal</b>\n"
+                    f"🫆 <b>CARLOS TERMINAL</b>\n"
                     f"🔔 تحديث صفقة <b>{sym}</b> ({direction})\n"
                     f"الحالة: <b>{st_lbl}</b> عند <code>{ex_p:{fmt}}</code> | العائد: <b>{pnl:+.2f}%</b>"
                 )
@@ -1232,7 +1232,7 @@ if "unicorn_tickers" not in st.session_state:
     st.session_state["unicorn_tickers"] = US_STOCKS_DEFAULT
 
 with st.sidebar:
-    st.header("🦄 إعدادات نموذج اليونيكورن")
+    st.header("🫆 إعدادات CARLOS TERMINAL")
     _ak, _as = _get_alpaca_config()
     if _ak and _as:
         st.success("⚡ تغذية الأسهم الأمريكية: Alpaca (لحظي)")
@@ -1294,7 +1294,7 @@ with st.sidebar:
     if _tg_tok and _tg_cid:
         st.success("✈️ بوت التلغرام متصل")
         if st.button("🔔 إرسال تنبيه تجريبي للتلغرام", use_container_width=True):
-            ok, detail = send_telegram_message_detail("🦄 <b>اختبار ناجح!</b>\nتم ربط شاشة نموذج اليونيكورن ببوت التلغرام بنجاح.")
+            ok, detail = send_telegram_message_detail("🫆 <b>اختبار ناجح!</b>\nتم ربط شاشة نموذج اليونيكورن ببوت التلغرام بنجاح.")
             if ok:
                 st.success("تم إرسال الرسالة التجريبية بنجاح!")
             else:
@@ -1308,7 +1308,7 @@ with st.sidebar:
 # ==============================================================================
 # التبويبات الرئيسية
 # ==============================================================================
-tab1, tab2, tab3 = st.tabs(["🦄 نتائج الفحص المباشر", "📓 سجل الصفقات والتتبع", "📊 الإحصائيات الأسبوعية (7 أيام)"])
+tab1, tab2, tab3 = st.tabs(["🫆 نتائج الفحص المباشر", "📓 سجل الصفقات والتتبع", "📊 الإحصائيات الأسبوعية (7 أيام)"])
 
 symbols = [s.strip().upper() for s in tickers_input.split(",") if s.strip()]
 
