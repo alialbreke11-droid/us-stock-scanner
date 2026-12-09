@@ -335,6 +335,106 @@ def normalize_symbol(symbol: str) -> str:
     return TV_SYMBOL_MAP.get(s, s)
 
 
+def _get_telegram_config() -> tuple[str, str]:
+    try:
+        bot_token = str(st.secrets.get("TELEGRAM_BOT_TOKEN", "")).strip()
+        chat_id = str(st.secrets.get("TELEGRAM_CHAT_ID", "")).strip()
+        return bot_token, chat_id
+    except Exception:
+        return "", ""
+
+
+def send_telegram_message(text: str) -> bool:
+    bot_token, chat_id = _get_telegram_config()
+    if not bot_token or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": "Streamlit-Unicorn-Scanner"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def format_unicorn_telegram_alert(item: dict, regime: dict | None = None) -> str:
+    fmt = ".4f" if item["entry"] < 10 else ".2f"
+    o_lo, o_hi = item["overlap_zone"]
+    dir_icon = "🟢 شراء (Bullish Unicorn)" if item["direction"] == "شراء" else "🔴 بيع (Bearish Unicorn)"
+    grade = "A+" if item["score"] >= 80 else ("B" if item["score"] >= 65 else "C")
+    regime_line = ""
+    if regime:
+        regime_line = f"\n🧭 حالة السوق: {regime['verdict']} ({regime['buy_pct']}%) | GEX: {regime['gex']['label']}"
+    return (
+        f"🦄 <b>إشارة نموذج اليونيكورن</b>\n"
+        f"📌 <b>{item['symbol']}</b> ({item['timeframe']}) — {dir_icon}\n"
+        f"⭐ التقييم: <b>{item['score']}% ({grade})</b> | {item['entry_state']}\n"
+        f"🎯 منطقة التداخل: <code>{o_lo:{fmt}} – {o_hi:{fmt}}</code>\n"
+        f"📥 الدخول (Entry): <code>{item['entry']:{fmt}}</code>\n"
+        f"🛑 الوقف (SL): <code>{item['stop_loss']:{fmt}}</code>\n"
+        f"✅ هدف 1: <code>{item['target_1']:{fmt}}</code> | هدف 2: <code>{item['target_2']:{fmt}}</code>\n"
+        f"⚖️ العائد/المخاطرة: <b>1:{item['rr_ratio']}</b>"
+        f"{regime_line}"
+    )
+
+
+def _get_alpaca_config() -> tuple[str, str]:
+    try:
+        key = str(st.secrets.get("ALPACA_API_KEY", "")).strip()
+        sec = str(st.secrets.get("ALPACA_SECRET_KEY", "")).strip()
+        return key, sec
+    except Exception:
+        return "", ""
+
+
+def is_us_equity_symbol(symbol: str) -> bool:
+    s = symbol.upper().strip()
+    return not (s.endswith("-USD") or "=" in s or s.startswith("^"))
+
+
+def _fetch_alpaca_bars(symbol: str, interval: str, days_back: int = 20, limit: int = 300) -> pd.DataFrame:
+    key, sec = _get_alpaca_config()
+    if not key or not sec:
+        return pd.DataFrame()
+    tf_map = {"1m": "1Min", "5m": "5Min", "15m": "15Min", "1h": "1Hour", "4h": "4Hour", "1d": "1Day"}
+    a_tf = tf_map.get(interval)
+    if not a_tf:
+        return pd.DataFrame()
+    start_iso = (datetime.utcnow() - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    url = (
+        f"https://data.alpaca.markets/v2/stocks/{symbol.upper().strip()}/bars"
+        f"?timeframe={a_tf}&start={start_iso}&limit={limit}&feed=iex&adjustment=raw&sort=asc"
+    )
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "APCA-API-KEY-ID": key,
+                "APCA-API-SECRET-KEY": sec,
+                "User-Agent": "Streamlit-Unicorn-Scanner",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        bars = data.get("bars") or []
+        if not bars:
+            return pd.DataFrame()
+        df = pd.DataFrame(bars)
+        df.index = pd.to_datetime(df["t"], utc=True)
+        df = df.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
+        for col in ("Open", "High", "Low", "Close", "Volume"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        return df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+    except Exception:
+        return pd.DataFrame()
+
+
 def is_crypto_symbol(symbol: str) -> bool:
     s = symbol.upper().strip()
     return s.endswith("-USD") and "=" not in s
@@ -375,6 +475,12 @@ def fetch_ohlcv(symbol: str, interval: str, period: str = "10d") -> pd.DataFrame
     if is_crypto_symbol(symbol):
         limit = 300 if interval in ("5m", "15m", "1m") else 200
         df = _fetch_binance_klines(symbol, interval, limit=limit)
+        if not df.empty:
+            return df
+
+    if is_us_equity_symbol(symbol):
+        days_back = 5 if interval == "1m" else (25 if interval in ("5m", "15m") else (90 if interval in ("1h", "4h") else 240))
+        df = _fetch_alpaca_bars(symbol, interval, days_back=days_back, limit=350)
         if not df.empty:
             return df
 
@@ -1124,6 +1230,11 @@ if "unicorn_tickers" not in st.session_state:
 
 with st.sidebar:
     st.header("🦄 إعدادات نموذج اليونيكورن")
+    _ak, _as = _get_alpaca_config()
+    if _ak and _as:
+        st.success("⚡ تغذية الأسهم الأمريكية: Alpaca (لحظي)")
+    else:
+        st.caption("📡 تغذية الأسهم: yfinance (أضف ALPACA_API_KEY في Secrets للأسعار اللحظية)")
 
     market_options = ["الأسهم الأمريكية", "قائمة الفيوتشر (Futures)", "العملات الرقمية والذهب والمؤشرات"]
     curr_idx = market_options.index(st.session_state["unicorn_market"]) if st.session_state["unicorn_market"] in market_options else 0
@@ -1174,6 +1285,19 @@ with st.sidebar:
     strict_first = st.checkbox("شرط الاختبار الأول فقط (استبعاد المناطق المختبرة)", value=True)
     min_score = st.slider("الحد الأدنى لقوة النموذج (%):", 45, 95, 60, step=5)
     auto_log = st.checkbox("تسجيل الصفقات الجديدة تلقائياً (A+ / B)", value=True)
+    tg_alerts = st.checkbox("🔔 إرسال تنبيه تلغرام للإشارات الجديدة", value=True)
+
+    _tg_tok, _tg_cid = _get_telegram_config()
+    if _tg_tok and _tg_cid:
+        st.success("✈️ بوت التلغرام متصل")
+        if st.button("🔔 إرسال تنبيه تجريبي للتلغرام", use_container_width=True):
+            ok = send_telegram_message("🦄 <b>اختبار ناجح!</b>\nتم ربط شاشة نموذج اليونيكورن ببوت التلغرام بنجاح.")
+            if ok:
+                st.success("تم إرسال الرسالة التجريبية!")
+            else:
+                st.error("تعذر الإرسال، تأكد من Token و Chat ID ومن ضغط Start داخل البوت.")
+    else:
+        st.caption("✈️ لتفعيل التلغرام أضف TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID في Secrets")
 
     run_scan_btn = st.button("🔍 فحص نموذج اليونيكورن الآن", type="primary", use_container_width=True)
 
@@ -1223,7 +1347,17 @@ if run_scan_btn or top_btn or "unicorn_results" not in st.session_state:
                             rr=item["rr_ratio"],
                         )
 
-            st.session_state["unicorn_market_regime"] = compute_market_regime()
+            regime_now = compute_market_regime()
+        st.session_state["unicorn_market_regime"] = regime_now
+        if tg_alerts and _get_telegram_config()[0]:
+            sent_keys = st.session_state.setdefault("unicorn_tg_sent", set())
+            for item in results:
+                if item["score"] >= min_score:
+                    oz = f"{item['overlap_zone'][0]:.4f}-{item['overlap_zone'][1]:.4f}"
+                    akey = f"{item['symbol']}|{item['direction']}|{item['timeframe']}|{oz}"
+                    if akey not in sent_keys:
+                        if send_telegram_message(format_unicorn_telegram_alert(item, regime_now)):
+                            sent_keys.add(akey)
         update_active_trades_status()
 
 
