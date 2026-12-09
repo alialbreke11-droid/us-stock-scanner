@@ -39,7 +39,7 @@ WATCHLIST = [
 
 EXEC_TF = "15m"
 HTF_TF = "4h"
-MIN_ALERT_SCORE = 65
+MIN_ALERT_SCORE = 75
 
 
 # ==============================================================================
@@ -67,17 +67,17 @@ def send_telegram(text: str) -> bool:
 
 def format_alert(item: dict, regime: dict | None) -> str:
     fmt = ".4f" if item["entry"] < 10 else ".2f"
-    o_lo, o_hi = item["overlap_zone"]
+    cur_p = item.get("current_price", item["entry"])
     dir_icon = "🟢 شراء (Bullish Unicorn)" if item["direction"] == "شراء" else "🔴 بيع (Bearish Unicorn)"
     grade = "A+" if item["score"] >= 80 else "B"
     regime_line = ""
     if regime:
         regime_line = f"\n🧭 حالة السوق: {regime['verdict']} ({regime['buy_pct']}%) | GEX: {regime['gex']['label']}"
     return (
-        f"🫆 <b>CARLOS TERMINAL</b> (تنبيه تلقائي)\n"
+        f"🫆 <b>CARLOS TERMINAL</b>\n"
         f"📌 <b>{item['symbol']}</b> ({item['timeframe']}) — {dir_icon}\n"
+        f"💵 السعر الآن: <code>{cur_p:{fmt}}</code>\n"
         f"⭐ التقييم: <b>{item['score']}% ({grade})</b> | {item['entry_state']}\n"
-        f"🎯 منطقة التداخل: <code>{o_lo:{fmt}} – {o_hi:{fmt}}</code>\n"
         f"📥 الدخول (Entry): <code>{item['entry']:{fmt}}</code>\n"
         f"🛑 الوقف (SL): <code>{item['stop_loss']:{fmt}}</code>\n"
         f"✅ هدف 1: <code>{item['target_1']:{fmt}}</code> | هدف 2: <code>{item['target_2']:{fmt}}</code>\n"
@@ -122,7 +122,7 @@ def _fetch_binance(symbol: str, interval: str, limit: int = 250) -> pd.DataFrame
             df.index = pd.to_datetime(df["open_time"], unit="ms", utc=True)
             for col in ("Open", "High", "Low", "Close", "Volume"):
                 df[col] = pd.to_numeric(df[col], errors="coerce")
-            return df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+            return df[["Open", "High", "Low", "Close", "Volume"]].dropna().iloc[::-1]
         except Exception:
             continue
     return pd.DataFrame()
@@ -140,7 +140,7 @@ def _fetch_alpaca(symbol: str, interval: str, days_back: int = 25, limit: int = 
     start_iso = (datetime.utcnow() - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%SZ")
     url = (
         f"https://data.alpaca.markets/v2/stocks/{symbol.upper().strip()}/bars"
-        f"?timeframe={a_tf}&start={start_iso}&limit={limit}&feed=iex&adjustment=raw&sort=asc"
+        f"?timeframe={a_tf}&start={start_iso}&limit={limit}&feed=iex&adjustment=raw&sort=desc"
     )
     try:
         req = urllib.request.Request(
@@ -378,7 +378,7 @@ def detect_unicorn(df: pd.DataFrame, htf_df: pd.DataFrame, direction: str) -> di
             score = min(100, 45 + (20 if body_r >= 0.62 else (14 if body_r >= 0.50 else 8)) + (20 if htf_yes else 0) + 15)
             state = "🎯 داخل منطقة التداخل الآن" if o_lo <= cur <= o_hi * 1.003 else "⏳ بانتظار العودة للاختبار"
             return {
-                "direction": "شراء", "overlap_zone": (o_lo, o_hi), "entry": entry, "stop_loss": sl,
+                "direction": "شراء", "current_price": cur, "overlap_zone": (o_lo, o_hi), "entry": entry, "stop_loss": sl,
                 "target_1": t1, "target_2": t2, "rr_ratio": round((t1 - entry) / risk, 2),
                 "htf_note": htf_note, "entry_state": state, "score": score,
             }
@@ -448,7 +448,7 @@ def detect_unicorn(df: pd.DataFrame, htf_df: pd.DataFrame, direction: str) -> di
             score = min(100, 45 + (20 if body_r >= 0.62 else (14 if body_r >= 0.50 else 8)) + (20 if htf_yes else 0) + 15)
             state = "🎯 داخل منطقة التداخل الآن" if o_lo * 0.997 <= cur <= o_hi else "⏳ بانتظار الارتداد للاختبار"
             return {
-                "direction": "بيع", "overlap_zone": (o_lo, o_hi), "entry": entry, "stop_loss": sl,
+                "direction": "بيع", "current_price": cur, "overlap_zone": (o_lo, o_hi), "entry": entry, "stop_loss": sl,
                 "target_1": t1, "target_2": t2, "rr_ratio": round((entry - t1) / risk, 2),
                 "htf_note": htf_note, "entry_state": state, "score": score,
             }
