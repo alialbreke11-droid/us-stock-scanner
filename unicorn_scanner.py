@@ -313,6 +313,27 @@ def add_trade(
 # ==============================================================================
 # جلب البيانات (Binance مباشر للعملات الرقمية + yfinance للأسهم والذهب والمؤشرات)
 # ==============================================================================
+TV_SYMBOL_MAP = {
+    "ES1!": "ES=F",
+    "MES1!": "ES=F",
+    "NQ1!": "NQ=F",
+    "MNQ1!": "NQ=F",
+    "CL1!": "CL=F",
+    "MCL1!": "CL=F",
+    "YM1!": "YM=F",
+    "GC1!": "GC=F",
+    "MGC1!": "GC=F",
+    "SI1!": "SI=F",
+    "MBT1!": "BTC-USD",
+    "MET1!": "ETH-USD",
+}
+
+
+def normalize_symbol(symbol: str) -> str:
+    s = symbol.upper().strip()
+    return TV_SYMBOL_MAP.get(s, s)
+
+
 def is_crypto_symbol(symbol: str) -> bool:
     s = symbol.upper().strip()
     return s.endswith("-USD") and "=" not in s
@@ -619,7 +640,11 @@ def detect_unicorn_setup(
             target_1 = max(nearest_liq, min_t1)
 
             htf_liq = _htf_opposing_liquidity(htf_df, entry_price, "شراء")
-            target_2 = max(target_1 * 1.01, htf_liq) if htf_liq and htf_liq > target_1 else entry_price + 3.0 * risk
+            target_2 = max(target_1 * 1.01, htf_liq) if htf_liq and htf_liq > target_1 else max(target_1 * 1.015, entry_price + 3.0 * risk)
+            if fvg_idx + 1 < n and float(np.max(highs[fvg_idx + 1 :])) >= target_1:
+                continue
+            if abs((current_price - overlap_high) / entry_price) * 100 > 5.0:
+                continue
             rr_ratio = round((target_1 - entry_price) / risk, 2)
 
             # التحقق من حالة السعر مقارنة بمنطقة الدخول
@@ -772,7 +797,11 @@ def detect_unicorn_setup(
             target_1 = min(nearest_liq, min_t1)
 
             htf_liq = _htf_opposing_liquidity(htf_df, entry_price, "بيع")
-            target_2 = min(target_1 * 0.99, htf_liq) if htf_liq and htf_liq < target_1 else entry_price - 3.0 * risk
+            target_2 = min(target_1 * 0.99, htf_liq) if htf_liq and htf_liq < target_1 else min(target_1 * 0.985, entry_price - 3.0 * risk)
+            if fvg_idx + 1 < n and float(np.min(lows[fvg_idx + 1 :])) <= target_1:
+                continue
+            if abs((overlap_low - current_price) / entry_price) * 100 > 5.0:
+                continue
             rr_ratio = round((entry_price - target_1) / risk, 2)
 
             dist_pct = ((overlap_low - current_price) / entry_price) * 100
@@ -827,6 +856,8 @@ def scan_symbol(
     use_midpoint_entry: bool,
     strict_first_test: bool,
 ) -> list[dict]:
+    orig_symbol = symbol.upper().strip()
+    symbol = normalize_symbol(orig_symbol)
     df = fetch_ohlcv(symbol, exec_tf, period="15d" if exec_tf == "15m" else "7d")
     if df.empty or len(df) < 40:
         return []
@@ -843,7 +874,7 @@ def scan_symbol(
             strict_first_test=strict_first_test,
         )
         if res:
-            res["symbol"] = symbol
+            res["symbol"] = orig_symbol if orig_symbol == symbol else f"{orig_symbol} ({symbol})"
             res["timeframe"] = exec_tf
             found.append(res)
     return found
@@ -864,7 +895,7 @@ def update_active_trades_status() -> None:
         t1 = float(df.loc[idx, "target_1"])
         open_str = str(df.loc[idx, "open_time"])
 
-        bars = fetch_ohlcv(sym, "1m", period="5d")
+        bars = fetch_ohlcv(normalize_symbol(sym.split(" (")[0]), "1m", period="5d")
         if bars.empty:
             continue
 
@@ -925,6 +956,7 @@ def update_active_trades_status() -> None:
 # الشريط الجانبي (إعدادات نموذج اليونيكورن)
 # ==============================================================================
 US_STOCKS_DEFAULT = "NVDA, AAPL, TSLA, MSFT, AMZN, META, AMD, SPY"
+FUTURES_DEFAULT = "ES=F, NQ=F, CL=F, YM=F, GC=F, BTC-USD, ETH-USD"
 CRYPTO_GOLD_DEFAULT = "BTC-USD, ETH-USD, SOL-USD, XRP-USD, GC=F, SI=F, NQ=F, ES=F"
 
 if "unicorn_market" not in st.session_state:
@@ -935,16 +967,21 @@ if "unicorn_tickers" not in st.session_state:
 with st.sidebar:
     st.header("🦄 إعدادات نموذج اليونيكورن")
 
+    market_options = ["الأسهم الأمريكية", "قائمة الفيوتشر (Futures)", "العملات الرقمية والذهب والمؤشرات"]
+    curr_idx = market_options.index(st.session_state["unicorn_market"]) if st.session_state["unicorn_market"] in market_options else 0
     market_choice = st.radio(
         "اختر السوق:",
-        ["الأسهم الأمريكية", "العملات الرقمية والذهب والمؤشرات"],
-        index=0 if st.session_state["unicorn_market"] == "الأسهم الأمريكية" else 1,
+        market_options,
+        index=curr_idx,
     )
     if market_choice != st.session_state["unicorn_market"]:
         st.session_state["unicorn_market"] = market_choice
-        st.session_state["unicorn_tickers"] = (
-            US_STOCKS_DEFAULT if market_choice == "الأسهم الأمريكية" else CRYPTO_GOLD_DEFAULT
-        )
+        if market_choice == "الأسهم الأمريكية":
+            st.session_state["unicorn_tickers"] = US_STOCKS_DEFAULT
+        elif market_choice == "قائمة الفيوتشر (Futures)":
+            st.session_state["unicorn_tickers"] = FUTURES_DEFAULT
+        else:
+            st.session_state["unicorn_tickers"] = CRYPTO_GOLD_DEFAULT
         st.session_state.pop("unicorn_results", None)
         st.rerun()
 
