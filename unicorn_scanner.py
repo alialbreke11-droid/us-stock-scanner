@@ -1648,7 +1648,7 @@ with tab3:
             with c_right:
                 st.subheader("⏱️ مقارنة الفريم الأكبر (4h)")
                 closed_w["htf_bucket"] = closed_w["htf_confluence"].apply(
-                    lambda txt: "4h متوافق ✅" if "متوافق" in str(txt) else "مستقل"
+                    lambda txt: "4h متوافق ✅" if any(k in str(txt) for k in ("متوافق", "منطقة طلب", "منطقة عرض", "سحب سيولة")) else "مستقل (بدون دعم 4h)"
                 )
                 st.dataframe(
                     _build_breakdown_table(closed_w, "htf_bucket", "حالة الفريم الأكبر"),
