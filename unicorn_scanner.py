@@ -31,6 +31,8 @@ TRADE_COLUMNS = [
     "symbol",
     "direction",
     "timeframe",
+    "market_type",
+    "market_align",
     "open_time",
     "close_time",
     "overlap_zone",
@@ -230,6 +232,26 @@ def _gh_write_csv(df: pd.DataFrame, filename: str) -> None:
         pass
 
 
+def classify_market_type(symbol: str) -> str:
+    s = str(symbol).upper().strip()
+    if s.endswith("-USD") and "=" not in s:
+        return "عملات"
+    if "=" in s or s.endswith("!"):
+        return "فيوتشر"
+    return "أسهم"
+
+
+def classify_market_alignment(direction: str, regime: dict | None) -> str:
+    if not regime:
+        return "محايد 🟡"
+    pct = int(regime.get("buy_pct", 50))
+    if 46 <= pct <= 54:
+        return "محايد 🟡"
+    if (direction == "شراء" and pct >= 55) or (direction == "بيع" and pct <= 45):
+        return "مع الاتجاه 🟢"
+    return "عكس الاتجاه 🔴"
+
+
 def load_trades() -> pd.DataFrame:
     df, _ = _gh_read_csv(TRADES_FILE)
     if df is None and os.path.exists(TRADES_FILE):
@@ -244,7 +266,7 @@ def load_trades() -> pd.DataFrame:
         if col not in df.columns:
             df[col] = ""
 
-    str_cols = ("symbol", "direction", "timeframe", "open_time", "close_time", "overlap_zone", "htf_confluence", "status", "notes")
+    str_cols = ("symbol", "direction", "timeframe", "market_type", "market_align", "open_time", "close_time", "overlap_zone", "htf_confluence", "status", "notes")
     for col in str_cols:
         if col in df.columns:
             df[col] = df[col].fillna("").astype(str)
@@ -257,6 +279,11 @@ def load_trades() -> pd.DataFrame:
     if "score" in df.columns:
         df["score"] = pd.to_numeric(df["score"], errors="coerce").fillna(0).astype(int)
 
+    df["market_type"] = df.apply(
+        lambda r: r["market_type"] if str(r["market_type"]).strip() else classify_market_type(str(r["symbol"])),
+        axis=1,
+    )
+    df["market_align"] = df["market_align"].replace("", "غير مصنف")
     return df[TRADE_COLUMNS]
 
 
@@ -277,6 +304,8 @@ def add_trade(
     t1: float,
     t2: float,
     rr: float,
+    market_align: str = "غير مصنف",
+    initial_status: str = "نشطة",
 ) -> None:
     if direction == "شراء" and not (sl < entry < t1):
         return
@@ -284,7 +313,11 @@ def add_trade(
         return
 
     df = load_trades()
-    active_same = df[(df["symbol"] == symbol) & (df["direction"] == direction) & (df["status"] == "نشطة")]
+    active_same = df[
+        (df["symbol"] == symbol)
+        & (df["direction"] == direction)
+        & (df["status"].isin(["نشطة", "بانتظار الدخول ⏳"]))
+    ]
     if not active_same.empty:
         return
 
@@ -293,6 +326,8 @@ def add_trade(
         "symbol": symbol,
         "direction": direction,
         "timeframe": timeframe,
+        "market_type": classify_market_type(symbol),
+        "market_align": market_align,
         "open_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "close_time": "",
         "overlap_zone": overlap_zone,
@@ -304,7 +339,7 @@ def add_trade(
         "target_2": float(t2),
         "rr_ratio": float(rr),
         "exit_price": np.nan,
-        "status": "نشطة",
+        "status": initial_status,
         "pnl_pct": 0.0,
         "notes": "",
     }
@@ -1176,11 +1211,11 @@ def compute_market_regime() -> dict:
 
 def update_active_trades_status() -> None:
     df = load_trades()
-    if df.empty or "نشطة" not in df["status"].values:
+    if df.empty or not df["status"].isin(["نشطة", "بانتظار الدخول ⏳"]).any():
         return
 
     changed = False
-    active_idxs = df[df["status"] == "نشطة"].index.tolist()
+    active_idxs = df[df["status"].isin(["نشطة", "بانتظار الدخول ⏳"])].index.tolist()
     for idx in active_idxs:
         sym = str(df.loc[idx, "symbol"])
         direction = str(df.loc[idx, "direction"])
@@ -1204,34 +1239,59 @@ def update_active_trades_status() -> None:
         if bars.empty:
             continue
 
+        curr_status = str(df.loc[idx, "status"])
         for _, row in bars.iterrows():
             hi = float(row["High"])
             lo = float(row["Low"])
-            hit = None
-            if direction == "بيع":
-                if hi >= sl:
-                    hit = ("وقف خسارة ❌", sl, ((entry - sl) / entry) * 100.0)
-                elif lo <= t1:
-                    hit = ("هدف 1 ✅", t1, ((entry - t1) / entry) * 100.0)
-            else:
-                if lo <= sl:
-                    hit = ("وقف خسارة ❌", sl, ((sl - entry) / entry) * 100.0)
-                elif hi >= t1:
-                    hit = ("هدف 1 ✅", t1, ((t1 - entry) / entry) * 100.0)
-            if hit:
-                st_lbl, ex_p, pnl = hit
-                df.loc[idx, "status"] = st_lbl
-                df.loc[idx, "exit_price"] = ex_p
-                df.loc[idx, "pnl_pct"] = round(pnl, 2)
-                df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                changed = True
-                fmt = ".4f" if ex_p < 10 else ".2f"
-                send_telegram_message(
-                    f"🫆 <b>CARLOS TERMINAL</b>\n"
-                    f"🔔 تحديث صفقة <b>{sym}</b> ({direction})\n"
-                    f"الحالة: <b>{st_lbl}</b> عند <code>{ex_p:{fmt}}</code> | العائد: <b>{pnl:+.2f}%</b>"
-                )
-                break
+            if curr_status == "بانتظار الدخول ⏳":
+                if direction == "بيع":
+                    if lo <= t1:
+                        df.loc[idx, "status"] = "ملغاة (فاتت) ⚪"
+                        df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                        df.loc[idx, "pnl_pct"] = 0.0
+                        changed = True
+                        break
+                    if hi >= entry:
+                        curr_status = "نشطة"
+                        df.loc[idx, "status"] = "نشطة"
+                        changed = True
+                else:
+                    if hi >= t1:
+                        df.loc[idx, "status"] = "ملغاة (فاتت) ⚪"
+                        df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                        df.loc[idx, "pnl_pct"] = 0.0
+                        changed = True
+                        break
+                    if lo <= entry:
+                        curr_status = "نشطة"
+                        df.loc[idx, "status"] = "نشطة"
+                        changed = True
+            if curr_status == "نشطة":
+                hit = None
+                if direction == "بيع":
+                    if hi >= sl:
+                        hit = ("وقف خسارة ❌", sl, ((entry - sl) / entry) * 100.0)
+                    elif lo <= t1:
+                        hit = ("هدف 1 ✅", t1, ((entry - t1) / entry) * 100.0)
+                else:
+                    if lo <= sl:
+                        hit = ("وقف خسارة ❌", sl, ((sl - entry) / entry) * 100.0)
+                    elif hi >= t1:
+                        hit = ("هدف 1 ✅", t1, ((t1 - entry) / entry) * 100.0)
+                if hit:
+                    st_lbl, ex_p, pnl = hit
+                    df.loc[idx, "status"] = st_lbl
+                    df.loc[idx, "exit_price"] = ex_p
+                    df.loc[idx, "pnl_pct"] = round(pnl, 2)
+                    df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    changed = True
+                    fmt = ".4f" if ex_p < 10 else ".2f"
+                    send_telegram_message(
+                        f"🫆 <b>CARLOS TERMINAL</b>\n"
+                        f"🔔 تحديث صفقة <b>{sym}</b> ({direction})\n"
+                        f"الحالة: <b>{st_lbl}</b> عند <code>{ex_p:{fmt}}</code> | العائد: <b>{pnl:+.2f}%</b>"
+                    )
+                    break
 
     if changed:
         save_trades(df)
@@ -1352,10 +1412,12 @@ if run_scan_btn or top_btn or "unicorn_results" not in st.session_state:
             results.sort(key=lambda x: x["score"], reverse=True)
             st.session_state["unicorn_results"] = results
 
+            regime_now = compute_market_regime()
             if auto_log:
                 for item in results:
                     if item["score"] >= 65:
                         oz = f"{item['overlap_zone'][0]:.4f} - {item['overlap_zone'][1]:.4f}"
+                        init_st = "نشطة" if "داخل منطقة التداخل" in item.get("entry_state", "") else "بانتظار الدخول ⏳"
                         add_trade(
                             symbol=item["symbol"],
                             direction=item["direction"],
@@ -1368,9 +1430,9 @@ if run_scan_btn or top_btn or "unicorn_results" not in st.session_state:
                             t1=item["target_1"],
                             t2=item["target_2"],
                             rr=item["rr_ratio"],
+                            market_align=classify_market_alignment(item["direction"], regime_now),
+                            initial_status=init_st,
                         )
-
-            regime_now = compute_market_regime()
         st.session_state["unicorn_market_regime"] = regime_now
         if tg_alerts and _get_telegram_config()[0]:
             sent_keys = st.session_state.setdefault("unicorn_tg_sent", set())
@@ -1505,21 +1567,91 @@ with tab2:
     else:
         st.dataframe(trades_df.sort_values(by="id", ascending=False), use_container_width=True, hide_index=True)
 
+def _build_breakdown_table(df_closed: pd.DataFrame, group_col: str, col_title: str) -> pd.DataFrame:
+    if df_closed.empty:
+        return pd.DataFrame(columns=[col_title, "المغلقة", "الرابحة", "نسبة النجاح", "صافي العائد"])
+    rows = []
+    for key, grp in df_closed.groupby(group_col, dropna=False):
+        label = str(key).strip() or "غير مصنف"
+        total = len(grp)
+        wins = int(grp["status"].str.contains("✅", na=False).sum())
+        wr = (wins / total * 100.0) if total > 0 else 0.0
+        pnl = float(grp["pnl_pct"].sum())
+        rows.append({
+            col_title: label,
+            "المغلقة": total,
+            "الرابحة": wins,
+            "نسبة النجاح": f"{wr:.1f}%",
+            "صافي العائد": f"{pnl:+.2f}%",
+        })
+    return pd.DataFrame(rows).sort_values(by="المغلقة", ascending=False)
+
+
 with tab3:
     trades_df = load_trades()
     if trades_df.empty:
         st.info("لا توجد بيانات كافية للإحصائيات الأسبوعية بعد.")
     else:
+        market_filter = st.radio(
+            "تصفية حسب السوق",
+            options=["الكل", "أسهم", "فيوتشر", "عملات"],
+            horizontal=True,
+            key="tab3_market_filter",
+        )
         trades_df["open_dt"] = pd.to_datetime(trades_df["open_time"], errors="coerce")
         cutoff = datetime.now() - timedelta(days=7)
-        week_df = trades_df[trades_df["open_dt"] >= cutoff]
-        closed_w = week_df[week_df["status"] != "نشطة"]
+        week_df = trades_df[trades_df["open_dt"] >= cutoff].copy()
+        if market_filter != "الكل":
+            week_df = week_df[week_df["market_type"] == market_filter].copy()
+
+        non_closed = {"نشطة", "بانتظار الدخول ⏳", "ملغاة (فاتت) ⚪"}
+        closed_w = week_df[~week_df["status"].isin(non_closed)].copy()
+        pending_cnt = int((week_df["status"] == "بانتظار الدخول ⏳").sum())
+        active_cnt = int((week_df["status"] == "نشطة").sum())
+        missed_cnt = int((week_df["status"] == "ملغاة (فاتت) ⚪").sum())
+
         wins_w = closed_w[closed_w["status"].str.contains("✅", na=False)]
         win_rate = (len(wins_w) / len(closed_w) * 100.0) if len(closed_w) > 0 else 0.0
         total_pnl = float(closed_w["pnl_pct"].sum()) if len(closed_w) > 0 else 0.0
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("صفقات الأسبوع", len(week_df))
-        m2.metric("الصفقات المغلقة", len(closed_w))
+        m2.metric("الصفقات المغلقة (الفعلية)", len(closed_w))
         m3.metric("نسبة النجاح (Win Rate)", f"{win_rate:.1f}%")
         m4.metric("صافي العائد (%)", f"{total_pnl:+.2f}%")
+
+        st.caption(
+            f"⏳ بانتظار الدخول: {pending_cnt}  |  🟢 نشطة حالياً: {active_cnt}  |  ⚪ ملغاة (فاتت): {missed_cnt}"
+        )
+
+        if closed_w.empty:
+            st.info("لا توجد صفقات مغلقة ضمن هذا الفلتر حتى الآن.")
+        else:
+            st.subheader("🧭 مقارنة الأداء: مع اتجاه السوق vs عكس الاتجاه")
+            st.dataframe(
+                _build_breakdown_table(closed_w, "market_align", "التوافق مع السوق"),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            c_left, c_right = st.columns(2)
+            with c_left:
+                st.subheader("⭐ مقارنة التقييم (A+ مقابل B)")
+                closed_w["grade_bucket"] = closed_w["score"].apply(
+                    lambda s: "A+ (80%+)" if int(s) >= 80 else ("B (65-79%)" if int(s) >= 65 else "C (<65%)")
+                )
+                st.dataframe(
+                    _build_breakdown_table(closed_w, "grade_bucket", "التقييم"),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            with c_right:
+                st.subheader("⏱️ مقارنة الفريم الأكبر (4h)")
+                closed_w["htf_bucket"] = closed_w["htf_confluence"].apply(
+                    lambda txt: "4h متوافق ✅" if "متوافق" in str(txt) else "مستقل"
+                )
+                st.dataframe(
+                    _build_breakdown_table(closed_w, "htf_bucket", "حالة الفريم الأكبر"),
+                    use_container_width=True,
+                    hide_index=True,
+                )
