@@ -41,7 +41,8 @@ WATCHLIST = [
 
 EXEC_TF = "15m"
 HTF_TF = "4h"
-MIN_ALERT_SCORE = 75
+MIN_LOG_SCORE = 65
+MIN_ALERT_SCORE = 80
 
 
 # ==============================================================================
@@ -124,7 +125,7 @@ def _fetch_binance(symbol: str, interval: str, limit: int = 250) -> pd.DataFrame
             df.index = pd.to_datetime(df["open_time"], unit="ms", utc=True)
             for col in ("Open", "High", "Low", "Close", "Volume"):
                 df[col] = pd.to_numeric(df[col], errors="coerce")
-            return df[["Open", "High", "Low", "Close", "Volume"]].dropna().iloc[::-1]
+            return df[["Open", "High", "Low", "Close", "Volume"]].dropna().sort_index(ascending=True)
         except Exception:
             continue
     return pd.DataFrame()
@@ -159,7 +160,7 @@ def _fetch_alpaca(symbol: str, interval: str, days_back: int = 25, limit: int = 
         df = df.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
         for col in ("Open", "High", "Low", "Close", "Volume"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
-        return df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+        return df[["Open", "High", "Low", "Close", "Volume"]].dropna().iloc[::-1].sort_index(ascending=True)
     except Exception:
         return pd.DataFrame()
 
@@ -526,7 +527,7 @@ def main() -> None:
         out = []
         for d in ("شراء", "بيع"):
             r = detect_unicorn(df, htf, d)
-            if r and r["score"] >= MIN_ALERT_SCORE:
+            if r and r["score"] >= MIN_LOG_SCORE:
                 r["symbol"] = sym
                 r["timeframe"] = EXEC_TF
                 out.append(r)
@@ -537,7 +538,7 @@ def main() -> None:
             for item in res_list:
                 oz = f"{item['overlap_zone'][0]:.4f} - {item['overlap_zone'][1]:.4f}"
                 akey = f"{item['symbol']}|{item['direction']}|{item['timeframe']}|{oz}"
-                if akey not in sent_keys:
+                if item["score"] >= MIN_ALERT_SCORE and akey not in sent_keys:
                     if send_telegram(format_alert(item, regime)):
                         sent_keys.add(akey)
                         keys_changed = True
