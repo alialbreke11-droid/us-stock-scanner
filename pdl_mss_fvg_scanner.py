@@ -7,24 +7,24 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 
 # ==============================================================================
-# إعداد الصفحة والتصميم الداكن المتوافق مع الجوال
+# CARLOS SWING 💰 — إعداد الصفحة والتصميم الداكن المتوافق مع الجوال
 # ==============================================================================
 st.set_page_config(
-    page_title="ماسح سيولة الأمس (PDL/PDH + MSS + FVG) | الأسهم الأمريكية",
-    page_icon="🎯",
+    page_title="CARLOS SWING 💰 | منصة السوينغ الذكية SMC + GEX",
+    page_icon="💰",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-TRADES_FILE = "pdl_mss_fvg_trades.csv"
+TRADES_FILE = "carlos_swing_trades.csv"
 GITHUB_REPO_DEFAULT = "alialbreke11-droid/us-stock-scanner"
 
 TRADE_COLUMNS = [
@@ -32,19 +32,20 @@ TRADE_COLUMNS = [
     "symbol",
     "direction",
     "market_align",
-    "killzone_ok",
-    "htf_aligned",
     "open_time",
     "close_time",
-    "pdl",
-    "pdh",
+    "ob_zone",
     "fvg_zone",
-    "score",
+    "score_10",
+    "size_label",
+    "shares",
+    "risk_usd",
     "entry",
     "stop_loss",
-    "target",
-    "target_pdh",
+    "target_1",
+    "target_2",
     "rr_ratio",
+    "tp1_hit",
     "exit_price",
     "status",
     "pnl_pct",
@@ -54,163 +55,78 @@ TRADE_COLUMNS = [
 st.markdown(
     """
     <style>
-    .stApp {
-        background-color: #0b1120 !important;
-        color: #f1f5f9 !important;
-    }
-    .block-container {
-        direction: rtl;
-        text-align: right;
-        padding-top: 1.4rem !important;
-    }
-    h1 {
-        font-size: 1.45rem !important;
-        color: #f8fafc !important;
-        line-height: 1.4 !important;
-    }
-    h2, h3, p, span, label, small, div {
-        color: #e2e8f0;
-    }
-    section[data-testid="stSidebar"] {
-        background-color: #0f172a !important;
-        direction: rtl;
-        text-align: right;
-    }
+    .stApp { background-color: #0b1120 !important; color: #f1f5f9 !important; }
+    .block-container { direction: rtl; text-align: right; padding-top: 1.3rem !important; }
+    h1 { font-size: 1.5rem !important; color: #f8fafc !important; }
+    h2, h3, p, span, label, small, div { color: #e2e8f0; }
+    section[data-testid="stSidebar"] { background-color: #0f172a !important; direction: rtl; text-align: right; }
     div[data-testid="stMetric"] {
         background-color: #111a2e !important;
         border: 1px solid #1e293b !important;
         padding: 12px 16px;
         border-radius: 12px;
     }
-    div[data-testid="stMetricValue"], div[data-testid="stMetricLabel"] {
-        color: #ffffff !important;
-    }
+    div[data-testid="stMetricValue"], div[data-testid="stMetricLabel"] { color: #ffffff !important; }
     button[kind="secondary"], button[data-testid="baseButton-secondary"] {
-        background-color: #1e293b !important;
-        color: #f8fafc !important;
-        border: 1px solid #334155 !important;
+        background-color: #1e293b !important; color: #f8fafc !important; border: 1px solid #334155 !important;
     }
-    [data-baseweb="tab"] {
-        color: #cbd5e1 !important;
-        font-weight: 600;
-    }
-    .regime-card {
+    [data-baseweb="tab"] { color: #cbd5e1 !important; font-weight: 600; }
+    .swing-card {
         background: #111a2e;
-        border: 1px solid #334155;
-        border-radius: 12px;
-        padding: 12px 16px;
+        border: 1px solid #1e293b;
+        border-radius: 14px;
+        padding: 14px 16px;
         margin-bottom: 12px;
     }
-    .pill-green {
-        background-color: #059669;
-        color: #ffffff !important;
-        padding: 3px 9px;
-        border-radius: 8px;
-        font-weight: 700;
-        font-size: 12px;
-        display: inline-block;
-        margin: 1px;
-    }
-    .pill-red {
-        background-color: #dc2626;
-        color: #ffffff !important;
-        padding: 3px 9px;
-        border-radius: 8px;
-        font-weight: 700;
-        font-size: 12px;
-        display: inline-block;
-        margin: 1px;
-    }
-    .pill-gold {
-        background-color: #d97706;
-        color: #ffffff !important;
-        padding: 3px 9px;
-        border-radius: 8px;
-        font-weight: 700;
-        font-size: 12px;
-        display: inline-block;
-        margin: 1px;
-    }
-    .pill-purple {
-        background-color: #6d28d9;
-        color: #ffffff !important;
-        padding: 3px 9px;
-        border-radius: 8px;
-        font-weight: 700;
-        font-size: 12px;
-        display: inline-block;
-        margin: 1px;
-    }
-    .pill-neutral {
-        background-color: #475569;
-        color: #e2e8f0 !important;
-        padding: 3px 9px;
-        border-radius: 8px;
-        font-weight: 700;
-        font-size: 12px;
-        display: inline-block;
-        margin: 1px;
-    }
+    .pill-green { background:#059669; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
+    .pill-red { background:#dc2626; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
+    .pill-gold { background:#d97706; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
+    .pill-purple { background:#6d28d9; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
+    .pill-neutral { background:#475569; color:#e2e8f0 !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-st.title("🎯 ماسح سيولة الأمس (PDL/PDH + MSS + FVG) — الأسهم الأمريكية")
+st.title("💰 CARLOS SWING — منصة صفقات السوينغ (SMC + VIX + GEX)")
 
 
 # ==============================================================================
-# GitHub & Telegram & Alpaca Secrets
+# Secrets (GitHub / Alpaca / Telegram)
 # ==============================================================================
 def _get_gh_config() -> tuple[str, str]:
     try:
-        token = st.secrets.get("GITHUB_TOKEN", "")
-        repo = st.secrets.get("GITHUB_REPO", GITHUB_REPO_DEFAULT)
-        return str(token).strip(), str(repo).strip()
+        return str(st.secrets.get("GITHUB_TOKEN", "")).strip(), str(st.secrets.get("GITHUB_REPO", GITHUB_REPO_DEFAULT)).strip()
     except Exception:
         return "", GITHUB_REPO_DEFAULT
 
 
 def _get_alpaca_config() -> tuple[str, str]:
     try:
-        key = str(st.secrets.get("ALPACA_API_KEY", "")).strip()
-        sec = str(st.secrets.get("ALPACA_SECRET_KEY", "")).strip()
-        return key, sec
+        return str(st.secrets.get("ALPACA_API_KEY", "")).strip(), str(st.secrets.get("ALPACA_SECRET_KEY", "")).strip()
     except Exception:
         return "", ""
 
 
 def _get_telegram_config() -> tuple[str, str]:
     try:
-        tok = str(st.secrets.get("TELEGRAM_BOT_TOKEN", "")).strip()
-        cid = str(st.secrets.get("TELEGRAM_CHAT_ID", "")).strip()
-        return tok, cid
+        return str(st.secrets.get("TELEGRAM_BOT_TOKEN", "")).strip(), str(st.secrets.get("TELEGRAM_CHAT_ID", "")).strip()
     except Exception:
         return "", ""
 
 
-def send_telegram_detail(text: str) -> tuple[bool, str]:
+def send_telegram_message(text: str) -> bool:
     tok, cid = _get_telegram_config()
     if not tok or not cid:
-        return False, "مفاتيح TELEGRAM_BOT_TOKEN أو TELEGRAM_CHAT_ID غير موجودة في Secrets."
+        return False
     url = f"https://api.telegram.org/bot{tok}/sendMessage"
     payload = json.dumps({"chat_id": cid, "text": text, "parse_mode": "HTML"}).encode("utf-8")
     try:
-        req = urllib.request.Request(
-            url, data=payload, method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": "PDL-Scanner"},
-        )
+        req = urllib.request.Request(url, data=payload, method="POST", headers={"Content-Type": "application/json", "User-Agent": "CARLOS-SWING"})
         with urllib.request.urlopen(req, timeout=8) as resp:
-            if resp.status == 200:
-                return True, "تم الإرسال بنجاح (HTTP 200)."
-            return False, f"HTTP {resp.status}"
-    except Exception as e:
-        return False, str(e)
-
-
-def send_telegram_message(text: str) -> bool:
-    ok, _ = send_telegram_detail(text)
-    return ok
+            return resp.status == 200
+    except Exception:
+        return False
 
 
 def _gh_read_csv(filename: str) -> tuple[pd.DataFrame | None, str | None]:
@@ -219,14 +135,7 @@ def _gh_read_csv(filename: str) -> tuple[pd.DataFrame | None, str | None]:
         return None, None
     url = f"https://api.github.com/repos/{repo}/contents/{filename}"
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "User-Agent": "Streamlit-Scanner",
-            },
-        )
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "CARLOS-SWING"})
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         content = base64.b64decode(data["content"]).decode("utf-8-sig")
@@ -242,34 +151,19 @@ def _gh_write_csv(df: pd.DataFrame, filename: str) -> None:
     url = f"https://api.github.com/repos/{repo}/contents/{filename}"
     sha = None
     try:
-        req_get = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "User-Agent": "Streamlit-Scanner",
-            },
-        )
+        req_get = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "CARLOS-SWING"})
         with urllib.request.urlopen(req_get, timeout=6) as resp:
             sha = json.loads(resp.read().decode("utf-8")).get("sha")
     except Exception:
         pass
-
     csv_b64 = base64.b64encode(df.to_csv(index=False).encode("utf-8-sig")).decode("ascii")
     payload = {"message": f"Update {filename}", "content": csv_b64, "branch": "main"}
     if sha:
         payload["sha"] = sha
     try:
         req_put = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            method="PUT",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "Content-Type": "application/json",
-                "User-Agent": "Streamlit-Scanner",
-            },
+            url, data=json.dumps(payload).encode("utf-8"), method="PUT",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "Content-Type": "application/json", "User-Agent": "CARLOS-SWING"},
         )
         urllib.request.urlopen(req_put, timeout=8).close()
     except Exception:
@@ -277,19 +171,8 @@ def _gh_write_csv(df: pd.DataFrame, filename: str) -> None:
 
 
 # ==============================================================================
-# إدارة سجل الصفقات وتصنيفها
+# سجل الصفقات وإدارة المخاطرة
 # ==============================================================================
-def classify_market_alignment(direction: str, regime: dict | None) -> str:
-    if not regime:
-        return "محايد 🟡"
-    pct = int(regime.get("buy_pct", 50))
-    if 46 <= pct <= 54:
-        return "محايد 🟡"
-    if (direction == "شراء" and pct >= 55) or (direction == "بيع" and pct <= 45):
-        return "مع الاتجاه 🟢"
-    return "عكس الاتجاه 🔴"
-
-
 def load_trades() -> pd.DataFrame:
     df, _ = _gh_read_csv(TRADES_FILE)
     if df is None and os.path.exists(TRADES_FILE):
@@ -299,34 +182,19 @@ def load_trades() -> pd.DataFrame:
             df = None
     if df is None:
         return pd.DataFrame(columns=TRADE_COLUMNS)
-
     for col in TRADE_COLUMNS:
         if col not in df.columns:
             df[col] = ""
-
-    str_cols = (
-        "symbol", "direction", "market_align", "killzone_ok", "htf_aligned",
-        "open_time", "close_time", "fvg_zone", "status", "notes",
-    )
+    str_cols = ("symbol", "direction", "market_align", "open_time", "close_time", "ob_zone", "fvg_zone", "size_label", "status", "notes")
     for col in str_cols:
         df[col] = df[col].fillna("").astype(str)
-
-    num_cols = ("pdl", "pdh", "entry", "stop_loss", "target", "target_pdh", "rr_ratio", "exit_price", "pnl_pct")
+    num_cols = ("risk_usd", "entry", "stop_loss", "target_1", "target_2", "rr_ratio", "exit_price", "pnl_pct")
     for col in num_cols:
         df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
-
-    df["score"] = pd.to_numeric(df["score"], errors="coerce").fillna(0).astype(int)
-
-    # توافق كامل مع الصفقات القديمة قبل التحديث
-    df["direction"] = df["direction"].replace("", "شراء")
-    df["target"] = df.apply(
-        lambda r: r["target"] if pd.notna(r["target"]) and r["target"] > 0 else r["target_pdh"],
-        axis=1,
-    )
+    for col in ("score_10", "shares"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+    df["tp1_hit"] = df["tp1_hit"].astype(str).str.lower().isin(["true", "1", "yes"])
     df["market_align"] = df["market_align"].replace("", "غير مصنف")
-    df["killzone_ok"] = df["killzone_ok"].replace("", "غير مصنف")
-    df["htf_aligned"] = df["htf_aligned"].replace("", "غير مصنف")
-
     return df[TRADE_COLUMNS]
 
 
@@ -335,56 +203,92 @@ def save_trades(df: pd.DataFrame) -> None:
     _gh_write_csv(df, TRADES_FILE)
 
 
-def add_trade(
-    symbol: str,
-    direction: str,
-    market_align: str,
-    killzone_ok: str,
-    htf_aligned: str,
-    pdl: float,
-    pdh: float,
-    fvg_zone: str,
-    score: int,
-    entry: float,
-    sl: float,
-    target: float,
-    rr: float,
-    initial_status: str = "نشطة",
-) -> None:
-    if direction == "شراء" and (sl is None or not (sl < entry < target)):
-        return
-    if direction == "بيع" and (sl is None or not (target < entry < sl)):
-        return
+def get_risk_state(df: pd.DataFrame, account_size: float) -> dict:
+    open_df = df[df["status"].isin(["نشطة", "هدف 1 (SL على الدخول) 🎯"])]
+    open_cnt = len(open_df)
+    open_risk_pct = (float(open_df["risk_usd"].sum()) / max(account_size, 1.0)) * 100.0 if not open_df.empty else 0.0
 
+    closed = df[~df["status"].isin(["نشطة", "بانتظار الدخول ⏳", "ملغاة ⚪", "هدف 1 (SL على الدخول) 🎯"])].copy()
+    closed["close_dt"] = pd.to_datetime(closed["close_time"], errors="coerce")
+    now = datetime.now()
+    today_closed = closed[closed["close_dt"].dt.date == now.date()]
+    week_closed = closed[closed["close_dt"] >= (now - timedelta(days=7))]
+
+    daily_pnl_pct = float(today_closed["pnl_pct"].sum()) if not today_closed.empty else 0.0
+    weekly_pnl_pct = float(week_closed["pnl_pct"].sum()) if not week_closed.empty else 0.0
+
+    # حساب الخسائر المتتالية (تخفيض الحجم 50% بعد 3 خسائر حتى ربحين)
+    consec_losses = 0
+    reduce_after_streak = False
+    if not closed.empty:
+        ordered = closed.sort_values(by="id", ascending=True)
+        streak_l = 0
+        wins_since_reduce = 0
+        for _, r in ordered.iterrows():
+            if float(r["pnl_pct"]) < 0:
+                streak_l += 1
+                wins_since_reduce = 0
+                if streak_l >= 3:
+                    reduce_after_streak = True
+            elif float(r["pnl_pct"]) > 0:
+                streak_l = 0
+                if reduce_after_streak:
+                    wins_since_reduce += 1
+                    if wins_since_reduce >= 2:
+                        reduce_after_streak = False
+        consec_losses = streak_l
+
+    halted_reason = ""
+    if open_cnt >= 3:
+        halted_reason = "الحد الأقصى 3 صفقات مفتوحة"
+    elif open_risk_pct >= 3.0:
+        halted_reason = "مجموع المخاطرة المفتوحة وصل 3%"
+    elif daily_pnl_pct <= -2.0:
+        halted_reason = "إيقاف يومي (خسارة ≥ 2%)"
+    elif weekly_pnl_pct <= -4.0:
+        halted_reason = "إيقاف أسبوعي (خسارة ≥ 4%)"
+
+    return {
+        "open_cnt": open_cnt,
+        "open_risk_pct": round(open_risk_pct, 2),
+        "daily_pnl_pct": round(daily_pnl_pct, 2),
+        "weekly_pnl_pct": round(weekly_pnl_pct, 2),
+        "consec_losses": consec_losses,
+        "reduce_after_streak": reduce_after_streak,
+        "halted_reason": halted_reason,
+    }
+
+
+def add_trade(item: dict, market_align: str, init_status: str) -> None:
     df = load_trades()
     active_same = df[
-        (df["symbol"] == symbol)
-        & (df["direction"] == direction)
-        & (df["status"].isin(["نشطة", "بانتظار الدخول ⏳"]))
+        (df["symbol"] == item["symbol"])
+        & (df["direction"] == item["direction"])
+        & (df["status"].isin(["نشطة", "بانتظار الدخول ⏳", "هدف 1 (SL على الدخول) 🎯"]))
     ]
     if not active_same.empty:
         return
-
     new_row = {
         "id": int(time.time() * 1000),
-        "symbol": symbol,
-        "direction": direction,
+        "symbol": item["symbol"],
+        "direction": item["direction"],
         "market_align": market_align,
-        "killzone_ok": killzone_ok,
-        "htf_aligned": htf_aligned,
         "open_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "close_time": "",
-        "pdl": float(pdl),
-        "pdh": float(pdh),
-        "fvg_zone": fvg_zone,
-        "score": int(score),
-        "entry": float(entry),
-        "stop_loss": float(sl),
-        "target": float(target),
-        "target_pdh": float(pdh),
-        "rr_ratio": float(rr),
+        "ob_zone": item["ob_zone_str"],
+        "fvg_zone": item["fvg_zone_str"],
+        "score_10": int(item["score_10"]),
+        "size_label": item["size_label"],
+        "shares": int(item["shares"]),
+        "risk_usd": float(item["risk_usd"]),
+        "entry": float(item["entry"]),
+        "stop_loss": float(item["stop_loss"]),
+        "target_1": float(item["target_1"]),
+        "target_2": float(item["target_2"]),
+        "rr_ratio": float(item["rr_ratio"]),
+        "tp1_hit": False,
         "exit_price": np.nan,
-        "status": initial_status,
+        "status": init_status,
         "pnl_pct": 0.0,
         "notes": "",
     }
@@ -393,13 +297,13 @@ def add_trade(
 
 
 # ==============================================================================
-# جلب البيانات اللحظية (Alpaca + yfinance fallback)
+# جلب البيانات (Alpaca اللحظي + yfinance)
 # ==============================================================================
-def _fetch_alpaca_bars(symbol: str, interval: str, days_back: int = 20, limit: int = 350) -> pd.DataFrame:
+def _fetch_alpaca_bars(symbol: str, interval: str, days_back: int = 30, limit: int = 500) -> pd.DataFrame:
     key, sec = _get_alpaca_config()
     if not key or not sec:
         return pd.DataFrame()
-    tf_map = {"1m": "1Min", "5m": "5Min", "15m": "15Min", "1h": "1Hour", "4h": "4Hour", "1d": "1Day"}
+    tf_map = {"1m": "1Min", "15m": "15Min", "30m": "30Min", "1h": "1Hour", "4h": "4Hour", "1d": "1Day"}
     a_tf = tf_map.get(interval)
     if not a_tf:
         return pd.DataFrame()
@@ -409,14 +313,7 @@ def _fetch_alpaca_bars(symbol: str, interval: str, days_back: int = 20, limit: i
         f"?timeframe={a_tf}&start={start_iso}&limit={limit}&feed=iex&adjustment=raw&sort=desc"
     )
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "APCA-API-KEY-ID": key,
-                "APCA-API-SECRET-KEY": sec,
-                "User-Agent": "PDL-Scanner",
-            },
-        )
+        req = urllib.request.Request(url, headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": sec, "User-Agent": "CARLOS-SWING"})
         with urllib.request.urlopen(req, timeout=6) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         bars = data.get("bars") or []
@@ -432,12 +329,12 @@ def _fetch_alpaca_bars(symbol: str, interval: str, days_back: int = 20, limit: i
         return pd.DataFrame()
 
 
-@st.cache_data(ttl=45)
-def fetch_ohlcv(symbol: str, interval: str, period: str = "10d") -> pd.DataFrame:
+@st.cache_data(ttl=60)
+def fetch_ohlcv(symbol: str, interval: str, period: str = "60d") -> pd.DataFrame:
     s = symbol.upper().strip()
-    if not s.startswith("^"):
-        days_back = 5 if interval == "1m" else (15 if interval in ("5m", "15m") else (45 if interval in ("1h", "4h") else 25))
-        df_a = _fetch_alpaca_bars(s, interval, days_back=days_back, limit=350)
+    if not s.startswith("^") and interval in ("1m", "15m", "30m", "1h"):
+        days_back = 5 if interval == "1m" else (25 if interval in ("15m", "30m") else 65)
+        df_a = _fetch_alpaca_bars(s, interval, days_back=days_back, limit=500)
         if not df_a.empty:
             return df_a
     try:
@@ -456,23 +353,13 @@ def fetch_ohlcv(symbol: str, interval: str, period: str = "10d") -> pd.DataFrame
         return pd.DataFrame()
 
 
-def get_live_price(symbol: str) -> float | None:
-    df = fetch_ohlcv(symbol, "1m", period="1d")
-    if not df.empty:
-        return round(float(df["Close"].iloc[-1]), 2)
-    return None
-
-
 @st.cache_data(ttl=120)
 def fetch_top_us_gainers(limit: int = 5) -> list[str]:
     key, sec = _get_alpaca_config()
     if key and sec:
         try:
             url = "https://data.alpaca.markets/v1beta1/screener/stocks/movers?top=20"
-            req = urllib.request.Request(
-                url,
-                headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": sec, "User-Agent": "PDL-Scanner"},
-            )
+            req = urllib.request.Request(url, headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": sec, "User-Agent": "CARLOS-SWING"})
             with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             picks = []
@@ -490,9 +377,8 @@ def fetch_top_us_gainers(limit: int = 5) -> list[str]:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=6) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        quotes = data["finance"]["result"][0]["quotes"]
         picks = []
-        for q in quotes:
+        for q in data["finance"]["result"][0]["quotes"]:
             sym = str(q.get("symbol", "")).upper().strip()
             price = float(q.get("regularMarketPrice", 0) or 0)
             if sym and sym.isalpha() and len(sym) <= 5 and price >= 5.0:
@@ -504,8 +390,30 @@ def fetch_top_us_gainers(limit: int = 5) -> list[str]:
     return []
 
 
+@st.cache_data(ttl=3600)
+def has_earnings_within_24h(symbol: str) -> tuple[bool, str]:
+    try:
+        cal = yf.Ticker(symbol).calendar
+        if not cal:
+            return False, ""
+        ed = None
+        if isinstance(cal, dict) and "Earnings Date" in cal and cal["Earnings Date"]:
+            ed = cal["Earnings Date"][0]
+        elif isinstance(cal, pd.DataFrame) and not cal.empty:
+            ed = cal.iloc[0, 0]
+        if ed is None:
+            return False, ""
+        ed_dt = pd.to_datetime(ed).tz_localize(None)
+        diff_h = (ed_dt - datetime.utcnow()).total_seconds() / 3600.0
+        if -6.0 <= diff_h <= 24.0:
+            return True, ed_dt.strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    return False, ""
+
+
 # ==============================================================================
-# حالة السوق العامة (SPY + QQQ + VIX + SPY GEX)
+# GEX (Gamma Flip + Call Wall + Put Wall) لكل من SPY و QQQ والسهم
 # ==============================================================================
 def _bs_gamma(spot: float, strike: float, t_years: float, iv: float) -> float:
     if spot <= 0 or strike <= 0 or t_years <= 0 or iv <= 0:
@@ -519,21 +427,26 @@ def _bs_gamma(spot: float, strike: float, t_years: float, iv: float) -> float:
         return 0.0
 
 
-@st.cache_data(ttl=120)
-def _compute_spy_gex(spot: float) -> dict:
-    res = {"available": False, "net_gex_m": 0.0, "label": "غير متاح", "call_wall": None, "put_wall": None}
+@st.cache_data(ttl=180)
+def compute_symbol_gex(symbol: str, spot: float) -> dict:
+    res = {
+        "available": False, "net_gex_m": 0.0, "call_wall": None,
+        "put_wall": None, "gamma_flip": None, "label": "غير متاح",
+    }
     if spot <= 0:
         return res
     try:
-        tk = yf.Ticker("SPY")
+        tk = yf.Ticker(symbol)
         exps = tk.options
         if not exps:
             return res
         now_dt = datetime.utcnow()
         net_gex = 0.0
-        call_gex_by_k: dict[float, float] = {}
-        put_gex_by_k: dict[float, float] = {}
+        call_gex: dict[float, float] = {}
+        put_gex: dict[float, float] = {}
+        net_by_strike: dict[float, float] = {}
         has_data = False
+
         for exp_str in exps[:2]:
             try:
                 exp_dt = datetime.strptime(exp_str, "%Y-%m-%d") + timedelta(hours=21)
@@ -542,7 +455,7 @@ def _compute_spy_gex(spot: float) -> dict:
                 for is_call, df_opt in ((True, chain.calls), (False, chain.puts)):
                     if df_opt is None or df_opt.empty:
                         continue
-                    sub = df_opt[(df_opt["strike"] >= spot * 0.92) & (df_opt["strike"] <= spot * 1.08)]
+                    sub = df_opt[(df_opt["strike"] >= spot * 0.88) & (df_opt["strike"] <= spot * 1.12)]
                     for _, r in sub.iterrows():
                         oi = float(r.get("openInterest") or 0)
                         iv = float(r.get("impliedVolatility") or 0)
@@ -554,351 +467,491 @@ def _compute_spy_gex(spot: float) -> dict:
                         has_data = True
                         if is_call:
                             net_gex += g_dollar
-                            call_gex_by_k[k] = call_gex_by_k.get(k, 0.0) + g_dollar
+                            call_gex[k] = call_gex.get(k, 0.0) + g_dollar
+                            net_by_strike[k] = net_by_strike.get(k, 0.0) + g_dollar
                         else:
                             net_gex -= g_dollar
-                            put_gex_by_k[k] = put_gex_by_k.get(k, 0.0) + g_dollar
+                            put_gex[k] = put_gex.get(k, 0.0) + g_dollar
+                            net_by_strike[k] = net_by_strike.get(k, 0.0) - g_dollar
             except Exception:
                 continue
+
         if not has_data:
             return res
-        net_m = round(net_gex / 1_000_000.0, 1)
+
+        # Gamma Flip: أول تقاطع للصافي التراكمي حول الصفر
+        gamma_flip = None
+        strikes_sorted = sorted(net_by_strike.keys())
+        cum = 0.0
+        prev_cum = None
+        prev_k = None
+        for k in strikes_sorted:
+            cum += net_by_strike[k]
+            if prev_cum is not None and ((prev_cum < 0 <= cum) or (prev_cum > 0 >= cum)):
+                gamma_flip = round((prev_k + k) / 2.0, 2)
+                break
+            prev_cum, prev_k = cum, k
+
+        net_m = round(net_gex / 1_000_000.0, 2)
         res["available"] = True
         res["net_gex_m"] = net_m
-        res["call_wall"] = max(call_gex_by_k, key=call_gex_by_k.get) if call_gex_by_k else None
-        res["put_wall"] = max(put_gex_by_k, key=put_gex_by_k.get) if put_gex_by_k else None
-        res["label"] = f"موجب (+${abs(net_m):.1f}M) — مستقر" if net_m >= 0 else f"سالب (-${abs(net_m):.1f}M) — تقلب عالٍ"
+        res["call_wall"] = round(max(call_gex, key=call_gex.get), 2) if call_gex else None
+        res["put_wall"] = round(max(put_gex, key=put_gex.get), 2) if put_gex else None
+        res["gamma_flip"] = gamma_flip
+        res["label"] = f"موجبة (+${abs(net_m):.1f}M)" if net_m >= 0 else f"سالبة (-${abs(net_m):.1f}M)"
         return res
     except Exception:
         return res
 
 
-@st.cache_data(ttl=90)
-def compute_market_regime() -> dict:
-    def _idx_sig(sym: str) -> tuple[int, float, float, str]:
-        df = fetch_ohlcv(sym, "15m", period="5d")
-        if df.empty or len(df) < 22:
-            return 0, 0.0, 0.0, "غير متاح"
-        c = df["Close"]
-        cur = float(c.iloc[-1])
-        ema20 = float(c.ewm(span=20, adjust=False).mean().iloc[-1])
-        prev = float(c.iloc[-2])
-        chg = ((cur - float(c.iloc[0])) / max(float(c.iloc[0]), 1e-9)) * 100.0
-        if cur > ema20 and cur >= prev:
-            return 2, cur, chg, "صاعد 🟢"
-        if cur > ema20:
-            return 1, cur, chg, "إيجابي 🟢"
-        if cur < ema20 and cur <= prev:
-            return -2, cur, chg, "هابط 🔴"
-        return -1, cur, chg, "سلبي 🔴"
+# ==============================================================================
+# محرك تعريفات SMC (Swing 5/5 + BOS + CHoCH + OB + FVG + Premium/Discount)
+# ==============================================================================
+def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    hi, lo, cl = df["High"], df["Low"], df["Close"]
+    tr = pd.concat([(hi - lo), (hi - cl.shift(1)).abs(), (lo - cl.shift(1)).abs()], axis=1).max(axis=1)
+    return tr.rolling(period, min_periods=1).mean()
 
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        f_spy = ex.submit(_idx_sig, "SPY")
-        f_qqq = ex.submit(_idx_sig, "QQQ")
-        f_vix = ex.submit(fetch_ohlcv, "^VIX", "15m", "5d")
-        s_spy, spy_p, _, spy_lbl = f_spy.result()
-        s_qqq, qqq_p, _, qqq_lbl = f_qqq.result()
-        df_vix = f_vix.result()
 
-    vix_p = float(df_vix["Close"].iloc[-1]) if not df_vix.empty else 0.0
-    vix_prev = float(df_vix["Close"].iloc[-2]) if len(df_vix) >= 2 else vix_p
-    if vix_p <= 0:
-        vix_score, vix_lbl = 0, "غير متاح"
-    elif vix_p < 18 and vix_p <= vix_prev:
-        vix_score, vix_lbl = 2, f"{vix_p:.2f} (هادئ 🟢)"
-    elif vix_p < 22:
-        vix_score, vix_lbl = 1, f"{vix_p:.2f} (طبيعي 🟡)"
-    elif vix_p < 27:
-        vix_score, vix_lbl = -1, f"{vix_p:.2f} (حذر 🟠)"
-    else:
-        vix_score, vix_lbl = -2, f"{vix_p:.2f} (خوف 🔴)"
+def find_swings(df: pd.DataFrame, lr: int = 5) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
+    highs = df["High"].values
+    lows = df["Low"].values
+    n = len(df)
+    sw_h, sw_l = [], []
+    for i in range(lr, n - lr):
+        if highs[i] == np.max(highs[i - lr : i + lr + 1]):
+            sw_h.append((i, float(highs[i])))
+        if lows[i] == np.min(lows[i - lr : i + lr + 1]):
+            sw_l.append((i, float(lows[i])))
+    return sw_h, sw_l
 
-    gex = _compute_spy_gex(spy_p)
-    gex_score = (1 if gex["net_gex_m"] >= 0 else -1) if gex["available"] else 0
-    total = s_spy + s_qqq + vix_score + gex_score
-    buy_pct = int(max(10, min(90, round(50 + total * 5.7))))
 
-    if total >= 2:
-        verdict, cls_name = "شراء (Risk-On 🟢)", "pill-green"
-    elif total <= -2:
-        verdict, cls_name = "بيع (Risk-Off 🔴)", "pill-red"
-    else:
-        verdict, cls_name = "محايد حذر 🟡", "pill-gold"
+def detect_structure_and_zones(df: pd.DataFrame, lr: int = 5) -> dict:
+    if df is None or len(df) < max(20, lr * 2 + 5):
+        return {"trend": "محايد", "sw_h": [], "sw_l": [], "events": [], "bull_obs": [], "bear_obs": [], "bull_fvgs": [], "bear_fvgs": [], "prem_disc": None}
+
+    sw_h, sw_l = find_swings(df, lr=lr)
+    atr = compute_atr(df, 14)
+    opens = df["Open"].values
+    highs = df["High"].values
+    lows = df["Low"].values
+    closes = df["Close"].values
+    n = len(df)
+
+    # تحديد الهيكل HH/HL أو LH/LL
+    hh_hl = len(sw_h) >= 2 and len(sw_l) >= 2 and sw_h[-1][1] > sw_h[-2][1] and sw_l[-1][1] > sw_l[-2][1]
+    lh_ll = len(sw_h) >= 2 and len(sw_l) >= 2 and sw_h[-1][1] < sw_h[-2][1] and sw_l[-1][1] < sw_l[-2][1]
+    trend = "صاعد" if hh_hl else ("هابط" if lh_ll else "محايد")
+
+    # BOS / CHoCH عبر إغلاق الجسم فقط
+    events = []
+    bull_obs, bear_obs = [], []
+    last_h_idx, last_h_val = (sw_h[-1] if sw_h else (0, float(highs[0])))
+    last_l_idx, last_l_val = (sw_l[-1] if sw_l else (0, float(lows[0])))
+
+    # مسح أحداث BOS و CHoCH الحديثة وتكوين OB
+    for j in range(1, len(sw_h)):
+        sh_i, sh_v = sw_h[j]
+        for k in range(sh_i + 1, min(n, sh_i + 25)):
+            if closes[k] > sh_v:
+                ev_type = "CHoCH صاعد" if (j >= 2 and sw_h[j][1] < sw_h[j - 1][1]) else "BOS صاعد"
+                events.append({"idx": k, "time": df.index[k], "type": ev_type, "level": sh_v, "dir": "شراء"})
+                # OB شراء: آخر شمعة هابطة قبل الكسر الصاعد
+                for b in range(k - 1, max(0, sh_i - 5) - 1, -1):
+                    if closes[b] < opens[b]:
+                        ob_low = float(lows[b])
+                        ob_high = float(max(opens[b], closes[b]))
+                        bull_obs.append({"idx": b, "low": ob_low, "high": ob_high, "ev_idx": k, "ev_type": ev_type})
+                        break
+                break
+
+    for j in range(1, len(sw_l)):
+        sl_i, sl_v = sw_l[j]
+        for k in range(sl_i + 1, min(n, sl_i + 25)):
+            if closes[k] < sl_v:
+                ev_type = "CHoCH هابط" if (j >= 2 and sw_l[j][1] > sw_l[j - 1][1]) else "BOS هابط"
+                events.append({"idx": k, "time": df.index[k], "type": ev_type, "level": sl_v, "dir": "بيع"})
+                # OB بيع: آخر شمعة صاعدة قبل الكسر الهابط
+                for b in range(k - 1, max(0, sl_i - 5) - 1, -1):
+                    if closes[b] > opens[b]:
+                        ob_low = float(min(opens[b], closes[b]))
+                        ob_high = float(highs[b])
+                        bear_obs.append({"idx": b, "low": ob_low, "high": ob_high, "ev_idx": k, "ev_type": ev_type})
+                        break
+                break
+
+    # FVG بحجم >= 0.3 ATR
+    bull_fvgs, bear_fvgs = [], []
+    for i in range(2, n):
+        atr_val = float(atr.iloc[i])
+        if highs[i - 2] < lows[i] and (lows[i] - highs[i - 2]) >= 0.3 * atr_val:
+            bull_fvgs.append({"idx": i, "low": float(highs[i - 2]), "high": float(lows[i])})
+        if lows[i - 2] > highs[i] and (lows[i - 2] - highs[i]) >= 0.3 * atr_val:
+            bear_fvgs.append({"idx": i, "low": float(highs[i]), "high": float(lows[i - 2])})
+
+    # Premium / Discount من آخر Swing Low و Swing High
+    prem_disc = None
+    if sw_h and sw_l:
+        s_hi = float(sw_h[-1][1])
+        s_lo = float(sw_l[-1][1])
+        if s_hi > s_lo:
+            mid = (s_hi + s_lo) / 2.0
+            cur = float(closes[-1])
+            prem_disc = {
+                "low": s_lo, "high": s_hi, "mid": mid,
+                "zone": "Discount 🟢" if cur <= mid else "Premium 🔴",
+                "pos_pct": round(((cur - s_lo) / (s_hi - s_lo)) * 100.0, 1),
+            }
+
+    recent_bull_choch = any(e["type"] == "CHoCH صاعد" and e["idx"] >= n - 12 for e in events)
+    recent_bear_choch = any(e["type"] == "CHoCH هابط" and e["idx"] >= n - 12 for e in events)
+    if trend == "محايد" and recent_bull_choch:
+        trend = "صاعد"
+    elif trend == "محايد" and recent_bear_choch:
+        trend = "هابط"
 
     return {
-        "verdict": verdict,
-        "verdict_cls": cls_name,
-        "buy_pct": buy_pct,
-        "spy_price": spy_p,
-        "spy_lbl": spy_lbl,
-        "qqq_price": qqq_p,
-        "qqq_lbl": qqq_lbl,
-        "vix_lbl": vix_lbl,
-        "gex": gex,
+        "trend": trend,
+        "sw_h": sw_h,
+        "sw_l": sw_l,
+        "events": events,
+        "bull_obs": bull_obs,
+        "bear_obs": bear_obs,
+        "bull_fvgs": bull_fvgs,
+        "bear_fvgs": bear_fvgs,
+        "prem_disc": prem_disc,
+        "atr_last": float(atr.iloc[-1]),
     }
 
 
 # ==============================================================================
-# محرك نموذج سيولة الأمس (PDL شراء + PDH بيع + MSS + FVG + NY Killzone)
+# فلتر السوق الكلي (SPY + QQQ + VIX + GEX)
 # ==============================================================================
-def _is_ny_open_killzone(ts) -> bool:
-    try:
-        t = pd.Timestamp(ts)
-        if t.tzinfo is None:
-            t = t.tz_localize("UTC")
-        ny = t.tz_convert(ZoneInfo("America/New_York"))
-        mins = ny.hour * 60 + ny.minute
-        return (9 * 60 + 30) <= mins <= (11 * 60 + 30)
-    except Exception:
-        return False
-
-
-def calculate_mss_score(
-    swept_liq: bool,
-    sweep_vol_ratio: float,
-    mss_confirmed: bool,
-    fvg_pct: float,
-    in_fvg: bool,
-    rr_ratio: float | None,
-    htf_1h_ok: bool,
-    htf_4h_ok: bool,
-    in_killzone: bool,
-    direction: str,
-) -> tuple[int, str, list[str]]:
-    score = 0
-    reasons = []
-    liq_name = "PDL" if direction == "شراء" else "PDH"
-
-    # 1. قوة سحب سيولة الأمس (25 نقطة)
-    if swept_liq:
-        if sweep_vol_ratio >= 1.3:
-            score += 25
-            reasons.append(f"✅ سحب {liq_name} بفوليوم قوي ({sweep_vol_ratio}x)")
+@st.cache_data(ttl=120)
+def compute_swing_macro_regime() -> dict:
+    def _idx_daily(sym: str) -> dict:
+        df = fetch_ohlcv(sym, "1d", period="2y")
+        if df.empty or len(df) < 50:
+            return {"symbol": sym, "price": 0.0, "trend": "محايد", "gex": compute_symbol_gex(sym, 0.0)}
+        c = df["Close"]
+        cur = float(c.iloc[-1])
+        ema50 = float(c.ewm(span=50, adjust=False).mean().iloc[-1])
+        ema200 = float(c.ewm(span=min(200, len(c)), adjust=False).mean().iloc[-1])
+        smc = detect_structure_and_zones(df.tail(120), lr=5)
+        if cur > ema50 and ema50 > ema200 and smc["trend"] == "صاعد":
+            tr = "صاعد"
+        elif cur < ema50 and ema50 < ema200 and smc["trend"] == "هابط":
+            tr = "هابط"
         else:
-            score += 15
-            reasons.append(f"• سحب {liq_name} ({sweep_vol_ratio}x)")
+            tr = "محايد"
+        return {"symbol": sym, "price": round(cur, 2), "ema50": round(ema50, 2), "ema200": round(ema200, 2), "trend": tr, "gex": compute_symbol_gex(sym, cur)}
 
-    # 2. كسر MSS واتساع FVG (30 نقطة)
-    if mss_confirmed:
-        score += 13
-        reasons.append("✅ كسر MSS مؤكد")
-    if fvg_pct >= 0.25:
-        score += 10
-        reasons.append(f"✅ FVG واضح ({fvg_pct}%)")
-    elif fvg_pct > 0:
-        score += 5
-        reasons.append(f"• FVG ضيق ({fvg_pct}%)")
-    if in_fvg:
-        score += 7
-        reasons.append("✅ السعر داخل FVG")
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_spy = ex.submit(_idx_daily, "SPY")
+        f_qqq = ex.submit(_idx_daily, "QQQ")
+        f_vix = ex.submit(fetch_ohlcv, "^VIX", "1d", "15d")
+        spy = f_spy.result()
+        qqq = f_qqq.result()
+        df_vix = f_vix.result()
 
-    # 3. العائد للمخاطرة (20 نقطة)
-    if rr_ratio is not None:
-        if rr_ratio >= 2.5:
-            score += 20
-            reasons.append(f"✅ عائد ممتاز 1:{rr_ratio}")
-        elif rr_ratio >= 1.5:
-            score += 12
-            reasons.append(f"• عائد جيد 1:{rr_ratio}")
-        else:
-            score += 4
-            reasons.append(f"⚠️ عائد منخفض 1:{rr_ratio}")
+    vix_p = float(df_vix["Close"].iloc[-1]) if not df_vix.empty else 0.0
+    vix_prev = float(df_vix["Close"].iloc[-2]) if len(df_vix) >= 2 else vix_p
+    vix_chg_pct = ((vix_p - vix_prev) / max(vix_prev, 1e-9)) * 100.0 if vix_prev > 0 else 0.0
 
-    # 4. دعم الفريمات الأكبر 1H و 4H (15 نقطة)
-    if htf_1h_ok and htf_4h_ok:
-        score += 15
-        reasons.append("✅ دعم 1H و 4H")
-    elif htf_1h_ok or htf_4h_ok:
-        score += 8
-        reasons.append("• دعم جزئي للفريم الأكبر")
+    # قواعد VIX (قسم 4)
+    if vix_p <= 0:
+        vix_mult, vix_aplus_only, vix_halt, vix_lbl = 1.0, False, False, "غير متاح"
+    elif vix_p > 30.0 or vix_chg_pct > 15.0:
+        vix_mult, vix_aplus_only, vix_halt, vix_lbl = 0.0, True, True, f"{vix_p:.2f} ({vix_chg_pct:+.1f}%) — إيقاف 🛑"
+    elif vix_p >= 25.0:
+        vix_mult, vix_aplus_only, vix_halt, vix_lbl = 0.50, True, False, f"{vix_p:.2f} — نصف حجم + A+ فقط 🟠"
+    elif vix_p >= 18.0:
+        vix_mult, vix_aplus_only, vix_halt, vix_lbl = 0.75, False, False, f"{vix_p:.2f} — تخفيض 25% 🟡"
     else:
-        reasons.append("⚠️ الفريمات الكبيرة معاكسة")
+        vix_mult, vix_aplus_only, vix_halt, vix_lbl = 1.0, False, False, f"{vix_p:.2f} — عادي 100% 🟢"
 
-    # 5. توقيت الافتتاح الأمريكي NY Open Killzone (10 نقاط)
-    if in_killzone:
-        score += 10
-        reasons.append("🔥 NY Open Killzone (9:30–11:30)")
+    # قواعد SPY & QQQ (قسم 3)
+    s_t, q_t = spy["trend"], qqq["trend"]
+    allow_buy = (s_t == "صاعد" and q_t == "صاعد") or ((s_t == "صاعد" and q_t == "محايد") or (q_t == "صاعد" and s_t == "محايد"))
+    buy_idx_mult = 1.0 if (s_t == "صاعد" and q_t == "صاعد") else (0.75 if allow_buy else 0.0)
+    allow_sell = (s_t == "هابط" and q_t == "هابط") or ((s_t == "هابط" and q_t == "محايد") or (q_t == "هابط" and s_t == "محايد"))
+    sell_idx_mult = 1.0 if (s_t == "هابط" and q_t == "هابط") else (0.75 if allow_sell else 0.0)
 
-    score = min(score, 100)
-    grade = "A+" if score >= 80 else ("B" if score >= 65 else "C")
-    return score, grade, reasons
+    return {
+        "spy": spy,
+        "qqq": qqq,
+        "vix_val": round(vix_p, 2),
+        "vix_chg_pct": round(vix_chg_pct, 2),
+        "vix_mult": vix_mult,
+        "vix_aplus_only": vix_aplus_only,
+        "vix_halt": vix_halt,
+        "vix_lbl": vix_lbl,
+        "allow_buy": allow_buy and not vix_halt,
+        "allow_sell": allow_sell and not vix_halt,
+        "buy_idx_mult": buy_idx_mult,
+        "sell_idx_mult": sell_idx_mult,
+    }
 
 
-def analyze_pdl_pdh_mss_fvg(
+def classify_market_alignment(direction: str, macro: dict | None) -> str:
+    if not macro:
+        return "محايد 🟡"
+    if direction == "شراء":
+        if macro["spy"]["trend"] == "صاعد" and macro["qqq"]["trend"] == "صاعد":
+            return "مع الاتجاه 🟢"
+        if macro["spy"]["trend"] == "هابط" or macro["qqq"]["trend"] == "هابط":
+            return "عكس الاتجاه 🔴"
+        return "محايد 🟡"
+    else:
+        if macro["spy"]["trend"] == "هابط" and macro["qqq"]["trend"] == "هابط":
+            return "مع الاتجاه 🟢"
+        if macro["spy"]["trend"] == "صاعد" or macro["qqq"]["trend"] == "صاعد":
+            return "عكس الاتجاه 🔴"
+        return "محايد 🟡"
+
+
+# ==============================================================================
+# تحليل سهم واحد وفق قواعد CARLOS SWING + تعديلات الإلغاء والـ Sweep
+# ==============================================================================
+def analyze_carlos_swing(
     symbol: str,
-    entry_tf: str,
-    sl_buffer_pct: float,
-    min_rr: float,
-    min_score: int,
+    confirm_tf: str,
+    macro: dict,
+    account_size: float,
+    risk_pct: float,
+    reduce_after_streak: bool,
+    sl_atr_mult: float,
+    has_macro_event_24h: bool,
 ) -> list[dict]:
     try:
-        df_1d = fetch_ohlcv(symbol, "1d", period="10d")
-        df_tf = fetch_ohlcv(symbol, entry_tf, period="5d")
-        df_1h = fetch_ohlcv(symbol, "1h", period="30d")
+        df_wk = fetch_ohlcv(symbol, "1wk", period="3y")
+        df_1d = fetch_ohlcv(symbol, "1d", period="3y")
+        df_4h = fetch_ohlcv(symbol, "4h", period="60d")
+        df_en = fetch_ohlcv(symbol, confirm_tf, period="20d")
 
-        if len(df_1d) < 2 or len(df_tf) < 25:
+        if len(df_1d) < 30 or len(df_4h) < 30 or len(df_en) < 25:
             return []
 
-        yesterday = df_1d.iloc[-2]
-        pdh = round(float(yesterday["High"]), 2)
-        pdl = round(float(yesterday["Low"]), 2)
+        smc_wk = detect_structure_and_zones(df_wk, lr=3) if len(df_wk) >= 15 else {"trend": "محايد"}
+        smc_1d = detect_structure_and_zones(df_1d.tail(160), lr=5)
+        smc_4h = detect_structure_and_zones(df_4h, lr=5)
+        smc_en = detect_structure_and_zones(df_en.tail(80), lr=3)
 
-        recent = df_tf.tail(35).copy()
-        current_price = round(float(recent["Close"].iloc[-1]), 2)
-        avg_vol = float(recent["Volume"].mean()) if "Volume" in recent and recent["Volume"].mean() > 0 else 1.0
+        cur_price = float(df_en["Close"].iloc[-1])
+        atr_4h = max(smc_4h["atr_last"], cur_price * 0.005)
+        gex_stock = compute_symbol_gex(symbol, cur_price)
+        earn_24h, earn_date = has_earnings_within_24h(symbol)
+        event_blocked = earn_24h or has_macro_event_24h
 
-        htf_1h_up = len(df_1h) >= 2 and float(df_1h["Close"].iloc[-1]) > float(df_1h["Close"].iloc[-2])
-        df_4h = df_1h.resample("4h").agg({"Close": "last"}).dropna() if not df_1h.empty else pd.DataFrame()
-        htf_4h_up = len(df_4h) >= 2 and float(df_4h["Close"].iloc[-1]) > float(df_4h["Close"].iloc[-2])
-
-        out = []
+        results = []
         for direction in ("شراء", "بيع"):
+            # 1. السياق اليومي
+            if direction == "شراء" and smc_1d["trend"] != "صاعد":
+                continue
+            if direction == "بيع" and smc_1d["trend"] != "هابط":
+                continue
+
+            # 2. فلتر SPY/QQQ و VIX
+            idx_allowed = macro["allow_buy"] if direction == "شراء" else macro["allow_sell"]
+            idx_mult = macro["buy_idx_mult"] if direction == "شراء" else macro["sell_idx_mult"]
+
+            # 3. منطقة Discount / Premium على 4h
+            pd_4h = smc_4h["prem_disc"]
+            if pd_4h is None:
+                continue
+            if direction == "شراء" and cur_price > pd_4h["mid"] * 1.01:
+                continue
+            if direction == "بيع" and cur_price < pd_4h["mid"] * 0.99:
+                continue
+
+            # 4. اختيار أحدث OB صالح (لم يُكسر بإغلاق 4h خلفه — قاعدة الإلغاء!)
+            obs = smc_4h["bull_obs"] if direction == "شراء" else smc_4h["bear_obs"]
+            fvgs = smc_4h["bull_fvgs"] if direction == "شراء" else smc_4h["bear_fvgs"]
+            valid_ob = None
+            for ob in reversed(obs):
+                post = df_4h.iloc[ob["ev_idx"] + 1 :]
+                if direction == "شراء":
+                    broken = not post.empty and (post["Close"] < ob["low"]).any()
+                    near_zone = ob["low"] <= cur_price <= ob["high"] * 1.03
+                else:
+                    broken = not post.empty and (post["Close"] > ob["high"]).any()
+                    near_zone = ob["low"] * 0.97 <= cur_price <= ob["high"]
+                if not broken and near_zone:
+                    valid_ob = ob
+                    break
+            if valid_ob is None:
+                continue
+
+            ob_lo, ob_hi = valid_ob["low"], valid_ob["high"]
+            # تداخل OB + FVG
+            overlap_fvg = None
+            for f in reversed(fvgs):
+                if max(ob_lo, f["low"]) <= min(ob_hi, f["high"]) or (
+                    direction == "شراء" and abs(f["low"] - ob_hi) <= 0.5 * atr_4h
+                ) or (
+                    direction == "بيع" and abs(ob_lo - f["high"]) <= 0.5 * atr_4h
+                ):
+                    overlap_fvg = f
+                    break
+
+            # 5. Sweep لسيولة صغيرة داخل المنطقة أو فوقها (دون كسر قاع/قمة OB!)
+            sweep_ok = False
+            post_ob = df_4h.iloc[valid_ob["ev_idx"] :]
+            if len(post_ob) >= 3:
+                if direction == "شراء":
+                    minor_lo = float(post_ob["Low"].iloc[:-1].min())
+                    if ob_lo <= float(post_ob["Low"].iloc[-1]) <= ob_hi and float(post_ob["Low"].iloc[-1]) < minor_lo and float(post_ob["Close"].iloc[-1]) > minor_lo:
+                        sweep_ok = True
+                else:
+                    minor_hi = float(post_ob["High"].iloc[:-1].max())
+                    if ob_lo <= float(post_ob["High"].iloc[-1]) <= ob_hi and float(post_ob["High"].iloc[-1]) > minor_hi and float(post_ob["Close"].iloc[-1]) < minor_hi:
+                        sweep_ok = True
+
+            # 6. تأكيد CHoCH أو BOS على فريم الدخول (15m–1h)
+            en_confirm = any(
+                e["dir"] == direction and e["idx"] >= len(df_en.tail(80)) - 15
+                for e in smc_en["events"]
+            )
+            in_ob_now = ob_lo <= cur_price <= ob_hi
+
+            # 7. الدخول والستوب (خلف الـ OB بهامش 0.1–0.25 ATR، بحد أقصى 2.5%)
+            entry = round(cur_price if (in_ob_now and en_confirm) else (ob_lo + ob_hi) / 2.0, 2)
+            eff_atr_mult = max(sl_atr_mult, 0.25) if (gex_stock["available"] and gex_stock["net_gex_m"] < 0) else sl_atr_mult
             if direction == "شراء":
-                sweep_indices = [i for i in range(3, len(recent) - 3) if float(recent["Low"].iloc[i]) < pdl]
-                htf_1h_ok = htf_1h_up
-                htf_4h_ok = htf_4h_up
-                target = pdh
+                sl = round(ob_lo - eff_atr_mult * atr_4h, 2)
+                risk_dist = entry - sl
             else:
-                sweep_indices = [i for i in range(3, len(recent) - 3) if float(recent["High"].iloc[i]) > pdh]
-                htf_1h_ok = not htf_1h_up
-                htf_4h_ok = not htf_4h_up
-                target = pdl
+                sl = round(ob_hi + eff_atr_mult * atr_4h, 2)
+                risk_dist = sl - entry
 
-            swept_liq = len(sweep_indices) > 0
-            mss_confirmed = False
-            fvg_low, fvg_high = None, None
-            fvg_pct = 0.0
-            sweep_vol_ratio = 1.0
-            in_fvg = False
-            near_fvg = False
-            in_killzone = False
+            sl_pct = (risk_dist / max(entry, 1e-9)) * 100.0
+            if risk_dist <= 0 or sl_pct > 2.5:
+                continue
 
-            if swept_liq:
-                sweep_idx = sweep_indices[-1]
-                in_killzone = _is_ny_open_killzone(recent.index[sweep_idx])
-                sweep_vol = float(recent["Volume"].iloc[sweep_idx]) if "Volume" in recent else avg_vol
-                sweep_vol_ratio = round(sweep_vol / avg_vol, 2)
-                lookback_start = max(0, sweep_idx - 8)
-
-                if direction == "شراء":
-                    swing_high = float(recent["High"].iloc[lookback_start:sweep_idx].max())
-                    post_sweep = recent.iloc[sweep_idx + 1 :]
-                    if not post_sweep[post_sweep["Close"] > swing_high].empty:
-                        mss_confirmed = True
-                    for k in range(len(recent) - 3, sweep_idx - 1, -1):
-                        c1_high = float(recent["High"].iloc[k])
-                        c2_bull = float(recent["Close"].iloc[k + 1]) > float(recent["Open"].iloc[k + 1])
-                        c3_low = float(recent["Low"].iloc[k + 2])
-                        if c2_bull and c3_low > c1_high:
-                            fvg_low = round(c1_high, 2)
-                            fvg_high = round(c3_low, 2)
-                            fvg_pct = round(((c3_low - c1_high) / c1_high) * 100, 2)
-                            break
+            # 8. الأهداف (TP1 = أقرب قمة/قاع 4h، TP2 = قمة/قاع اليومي أو Call/Put Wall)
+            if direction == "شراء":
+                cands_4h = [v for _, v in smc_4h["sw_h"] if v > entry * 1.01]
+                tp1 = round(min(cands_4h) if cands_4h else entry + 2.0 * risk_dist, 2)
+                cands_1d = [v for _, v in smc_1d["sw_h"] if v > tp1]
+                daily_tgt = min(cands_1d) if cands_1d else entry * 1.045
+                if gex_stock["available"] and gex_stock["call_wall"] and gex_stock["call_wall"] > entry:
+                    tp2 = round(min(daily_tgt, gex_stock["call_wall"]), 2)
+                    # قاعدة المنع: Call Wall أقرب من 1.5%
+                    if ((gex_stock["call_wall"] - entry) / entry) * 100.0 < 1.5:
+                        continue
                 else:
-                    swing_low = float(recent["Low"].iloc[lookback_start:sweep_idx].min())
-                    post_sweep = recent.iloc[sweep_idx + 1 :]
-                    if not post_sweep[post_sweep["Close"] < swing_low].empty:
-                        mss_confirmed = True
-                    for k in range(len(recent) - 3, sweep_idx - 1, -1):
-                        c1_low = float(recent["Low"].iloc[k])
-                        c2_bear = float(recent["Close"].iloc[k + 1]) < float(recent["Open"].iloc[k + 1])
-                        c3_high = float(recent["High"].iloc[k + 2])
-                        if c2_bear and c3_high < c1_low:
-                            fvg_low = round(c3_high, 2)
-                            fvg_high = round(c1_low, 2)
-                            fvg_pct = round(((c1_low - c3_high) / c1_low) * 100, 2)
-                            break
-
-            entry_price = current_price
-            stop_loss = None
-            rr_ratio = None
-
-            if fvg_low is not None and fvg_high is not None:
-                in_fvg = (fvg_low * 0.998) <= current_price <= (fvg_high * 1.003)
-                if direction == "شراء":
-                    near_fvg = (not in_fvg) and (fvg_high < current_price <= fvg_high * 1.015)
-                    entry_price = current_price if in_fvg else fvg_high
-                    cand_sl = round(fvg_low * (1 - sl_buffer_pct / 100.0), 2)
-                    if cand_sl < entry_price < target:
-                        stop_loss = cand_sl
-                        rr_ratio = round((target - entry_price) / (entry_price - stop_loss), 2)
+                    tp2 = round(daily_tgt, 2)
+                tp2_pct = ((tp2 - entry) / entry) * 100.0
+            else:
+                cands_4h = [v for _, v in smc_4h["sw_l"] if v < entry * 0.99]
+                tp1 = round(max(cands_4h) if cands_4h else entry - 2.0 * risk_dist, 2)
+                cands_1d = [v for _, v in smc_1d["sw_l"] if v < tp1]
+                daily_tgt = max(cands_1d) if cands_1d else entry * 0.955
+                if gex_stock["available"] and gex_stock["put_wall"] and gex_stock["put_wall"] < entry:
+                    tp2 = round(max(daily_tgt, gex_stock["put_wall"]), 2)
+                    if ((entry - gex_stock["put_wall"]) / entry) * 100.0 < 1.5:
+                        continue
                 else:
-                    near_fvg = (not in_fvg) and (fvg_low * 0.985 <= current_price < fvg_low)
-                    entry_price = current_price if in_fvg else fvg_low
-                    cand_sl = round(fvg_high * (1 + sl_buffer_pct / 100.0), 2)
-                    if target < entry_price < cand_sl:
-                        stop_loss = cand_sl
-                        rr_ratio = round((entry_price - target) / (stop_loss - entry_price), 2)
+                    tp2 = round(daily_tgt, 2)
+                tp2_pct = ((entry - tp2) / entry) * 100.0
 
-            score, grade, reasons = calculate_mss_score(
-                swept_liq, sweep_vol_ratio, mss_confirmed, fvg_pct, in_fvg,
-                rr_ratio, htf_1h_ok, htf_4h_ok, in_killzone, direction,
-            )
+            rr_ratio = round((abs(tp2 - entry)) / risk_dist, 2)
+            if rr_ratio < 2.0 or tp2_pct < 3.0:
+                continue
 
-            setup_valid = (
-                swept_liq
-                and mss_confirmed
-                and (fvg_low is not None)
-                and (stop_loss is not None)
-                and (rr_ratio is not None)
-                and (rr_ratio >= min_rr)
-                and (score >= min_score)
-            )
-            signal_active = setup_valid and in_fvg
-            fvg_str = f"{fvg_low:.2f} - {fvg_high:.2f}" if fvg_low and fvg_high else "-"
-            htf_lbl = "متوافق ✅" if htf_4h_ok else "مستقل"
+            # 9. نظام النقاط (من 10)
+            pts_htf = 2 if (smc_wk["trend"] == smc_1d["trend"]) else 1
+            pts_idx = 2 if idx_mult == 1.0 else (1 if idx_allowed else 0)
+            pts_vix = 1 if (not macro["vix_halt"] and macro["vix_val"] < 25) else 0
+            pts_swp = 1 if sweep_ok else 0
+            pts_ovl = 1 if overlap_fvg is not None else 0
+            gex_ok = (not gex_stock["available"]) or (gex_stock["net_gex_m"] >= 0) or (idx_mult == 1.0)
+            pts_gex = 2 if (gex_stock["available"] and gex_stock["net_gex_m"] >= 0) else (1 if gex_ok else 0)
+            pts_en = 1 if en_confirm else 0
+            score_10 = pts_htf + pts_idx + pts_vix + pts_swp + pts_ovl + pts_gex + pts_en
 
-            if swept_liq:
-                out.append({
-                    "symbol": symbol,
-                    "direction": direction,
-                    "price": current_price,
-                    "pdl": pdl,
-                    "pdh": pdh,
-                    "swept_liq": swept_liq,
-                    "mss_confirmed": mss_confirmed,
-                    "fvg_zone": fvg_str,
-                    "in_fvg": in_fvg,
-                    "near_fvg": near_fvg,
-                    "in_killzone": in_killzone,
-                    "killzone_lbl": "نعم 🔥" if in_killzone else "لا",
-                    "htf_aligned": htf_lbl,
-                    "score": score,
-                    "grade": grade,
-                    "reasons": reasons,
-                    "entry": entry_price,
-                    "stop_loss": stop_loss,
-                    "target": target,
-                    "rr_ratio": rr_ratio,
-                    "setup_valid": setup_valid,
-                    "signal_active": signal_active,
-                })
-        return out
+            if macro["vix_aplus_only"] and score_10 < 8:
+                continue
+            if gex_stock["available"] and gex_stock["net_gex_m"] < 0 and idx_mult < 1.0:
+                continue  # لا دخول معاكس للاتجاه عند جاما سالبة
+
+            if score_10 >= 8:
+                size_mult_score, size_lbl = 1.0, "حجم كامل (8–10)"
+            elif score_10 >= 6:
+                size_mult_score, size_lbl = 0.5, "نصف حجم (6–7)"
+            else:
+                size_mult_score, size_lbl = 0.0, "مرفوض (<6)"
+
+            total_mult = size_mult_score * idx_mult * macro["vix_mult"] * (0.70 if (gex_stock["available"] and gex_stock["net_gex_m"] < 0) else 1.0) * (0.50 if reduce_after_streak else 1.0)
+            if event_blocked or not idx_allowed:
+                total_mult = 0.0
+
+            risk_usd = round(account_size * (risk_pct / 100.0) * total_mult, 2)
+            shares = int(math.floor(risk_usd / risk_dist)) if risk_usd > 0 else 0
+
+            results.append({
+                "symbol": symbol,
+                "direction": direction,
+                "price": round(cur_price, 2),
+                "score_10": score_10,
+                "size_label": size_lbl,
+                "shares": shares,
+                "risk_usd": risk_usd,
+                "entry": entry,
+                "stop_loss": sl,
+                "sl_pct": round(sl_pct, 2),
+                "target_1": tp1,
+                "target_2": tp2,
+                "tp2_pct": round(tp2_pct, 2),
+                "rr_ratio": rr_ratio,
+                "ob_zone": (round(ob_lo, 2), round(ob_hi, 2)),
+                "ob_zone_str": f"{ob_lo:.2f} - {ob_hi:.2f}",
+                "fvg_zone_str": f"{overlap_fvg['low']:.2f} - {overlap_fvg['high']:.2f}" if overlap_fvg else "-",
+                "in_ob_now": in_ob_now,
+                "en_confirm": en_confirm,
+                "sweep_ok": sweep_ok,
+                "gex": gex_stock,
+                "earn_24h": earn_24h,
+                "earn_date": earn_date,
+                "event_blocked": event_blocked,
+                "idx_allowed": idx_allowed,
+                "eligible": (score_10 >= 6 and total_mult > 0 and shares > 0),
+                "pts_detail": f"أسبوعي/يومي:{pts_htf} | SPY/QQQ:{pts_idx} | VIX:{pts_vix} | Sweep:{pts_swp} | OB+FVG:{pts_ovl} | GEX:{pts_gex} | تأكيد:{pts_en}",
+            })
+        return results
     except Exception:
         return []
 
 
 # ==============================================================================
-# تتبع الصفقات الواقعي (بانتظار الدخول ⏳ -> نشطة -> هدف/ستوب أو ملغاة ⚪)
+# تتبع الصفقات الحي (كسر OB قبل الدخول -> ملغاة ⚪ | TP1 -> 50% + BE | TP2/SL)
 # ==============================================================================
-def update_active_trades_status() -> pd.DataFrame:
+def update_swing_trades(account_size: float) -> pd.DataFrame:
     df = load_trades()
-    if df.empty or not df["status"].isin(["نشطة", "بانتظار الدخول ⏳"]).any():
+    if df.empty:
+        return df
+    active_mask = df["status"].isin(["نشطة", "بانتظار الدخول ⏳", "هدف 1 (SL على الدخول) 🎯"])
+    if not active_mask.any():
         return df
 
     changed = False
-    for idx in df[df["status"].isin(["نشطة", "بانتظار الدخول ⏳"])].index.tolist():
+    for idx in df[active_mask].index.tolist():
         sym = str(df.at[idx, "symbol"])
-        direction = str(df.at[idx, "direction"]) or "شراء"
+        direction = str(df.at[idx, "direction"])
         entry = float(df.at[idx, "entry"])
         sl = float(df.at[idx, "stop_loss"])
-        target = float(df.at[idx, "target"])
+        tp1 = float(df.at[idx, "target_1"])
+        tp2 = float(df.at[idx, "target_2"])
         open_str = str(df.at[idx, "open_time"])
+        try:
+            ob_parts = [float(x.strip()) for x in str(df.at[idx, "ob_zone"]).split("-")]
+            ob_lo, ob_hi = ob_parts[0], ob_parts[1]
+        except Exception:
+            ob_lo, ob_hi = entry * 0.98, entry * 1.02
 
-        bars = fetch_ohlcv(sym, "1m", period="5d")
+        bars = fetch_ohlcv(sym, "1h", period="10d")
         if bars.empty:
             continue
-
         try:
             open_dt = pd.to_datetime(open_str)
             if bars.index.tz is not None:
@@ -909,76 +962,271 @@ def update_active_trades_status() -> pd.DataFrame:
         if bars.empty:
             continue
 
-        curr_status = str(df.at[idx, "status"])
+        curr_st = str(df.at[idx, "status"])
+        tp1_done = bool(df.at[idx, "tp1_hit"])
         for _, row in bars.iterrows():
-            hi, lo = float(row["High"]), float(row["Low"])
-            if curr_status == "بانتظار الدخول ⏳":
-                if direction == "بيع":
-                    if lo <= target:
-                        df.at[idx, "status"] = "ملغاة (فاتت) ⚪"
-                        df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                        df.at[idx, "pnl_pct"] = 0.0
-                        changed = True
-                        break
-                    if hi >= entry:
-                        curr_status = "نشطة"
-                        df.at[idx, "status"] = "نشطة"
-                        changed = True
-                else:
-                    if hi >= target:
-                        df.at[idx, "status"] = "ملغاة (فاتت) ⚪"
-                        df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                        df.at[idx, "pnl_pct"] = 0.0
-                        changed = True
-                        break
-                    if lo <= entry:
-                        curr_status = "نشطة"
-                        df.at[idx, "status"] = "نشطة"
-                        changed = True
-
-            if curr_status == "نشطة":
-                hit = None
-                if direction == "بيع":
-                    if hi >= sl:
-                        hit = ("ضرب الستوب ❌", sl, ((entry - sl) / entry) * 100.0)
-                    elif lo <= target:
-                        hit = ("تحقق الهدف ✅", target, ((entry - target) / entry) * 100.0)
-                else:
-                    if lo <= sl:
-                        hit = ("ضرب الستوب ❌", sl, ((sl - entry) / entry) * 100.0)
-                    elif hi >= target:
-                        hit = ("تحقق الهدف ✅", target, ((target - entry) / entry) * 100.0)
-                if hit:
-                    st_lbl, ex_p, pnl = hit
-                    df.at[idx, "status"] = st_lbl
-                    df.at[idx, "exit_price"] = ex_p
-                    df.at[idx, "pnl_pct"] = round(pnl, 2)
+            hi, lo, cl = float(row["High"]), float(row["Low"]), float(row["Close"])
+            if curr_st == "بانتظار الدخول ⏳":
+                # قاعدة الإلغاء الجديدة: كسر OB بإغلاق خلفه قبل الدخول
+                if (direction == "شراء" and cl < ob_lo) or (direction == "بيع" and cl > ob_hi):
+                    df.at[idx, "status"] = "ملغاة (كسر OB) ⚪"
                     df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    df.at[idx, "pnl_pct"] = 0.0
                     changed = True
-                    send_telegram_message(
-                        f"🎯 <b>[PDL/PDH] تحديث صفقة {sym}</b> ({direction})\n"
-                        f"الحالة: <b>{st_lbl}</b> عند <code>{ex_p:.2f}</code> | العائد: <b>{pnl:+.2f}%</b>"
-                    )
                     break
+                if (direction == "شراء" and lo <= entry) or (direction == "بيع" and hi >= entry):
+                    curr_st = "نشطة"
+                    df.at[idx, "status"] = "نشطة"
+                    changed = True
 
+            if curr_st in ("نشطة", "هدف 1 (SL على الدخول) 🎯"):
+                eff_sl = entry if tp1_done else sl
+                if direction == "شراء":
+                    if lo <= eff_sl:
+                        pnl_2nd = ((eff_sl - entry) / entry) * 100.0
+                        pnl_tot = (0.5 * ((tp1 - entry) / entry) * 100.0 + 0.5 * pnl_2nd) if tp1_done else pnl_2nd
+                        df.at[idx, "status"] = "إغلاق على الدخول (BE) 🟡" if tp1_done else "وقف خسارة ❌"
+                        df.at[idx, "exit_price"] = eff_sl
+                        df.at[idx, "pnl_pct"] = round(pnl_tot, 2)
+                        df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                        changed = True
+                        break
+                    if not tp1_done and hi >= tp1:
+                        tp1_done = True
+                        curr_st = "هدف 1 (SL على الدخول) 🎯"
+                        df.at[idx, "tp1_hit"] = True
+                        df.at[idx, "status"] = curr_st
+                        df.at[idx, "pnl_pct"] = round(0.5 * ((tp1 - entry) / entry) * 100.0, 2)
+                        changed = True
+                    if hi >= tp2:
+                        pnl_tot = 0.5 * ((tp1 - entry) / entry) * 100.0 + 0.5 * ((tp2 - entry) / entry) * 100.0
+                        df.at[idx, "status"] = "هدف 2 ✅"
+                        df.at[idx, "exit_price"] = tp2
+                        df.at[idx, "pnl_pct"] = round(pnl_tot, 2)
+                        df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                        changed = True
+                        break
+                else:
+                    if hi >= eff_sl:
+                        pnl_2nd = ((entry - eff_sl) / entry) * 100.0
+                        pnl_tot = (0.5 * ((entry - tp1) / entry) * 100.0 + 0.5 * pnl_2nd) if tp1_done else pnl_2nd
+                        df.at[idx, "status"] = "إغلاق على الدخول (BE) 🟡" if tp1_done else "وقف خسارة ❌"
+                        df.at[idx, "exit_price"] = eff_sl
+                        df.at[idx, "pnl_pct"] = round(pnl_tot, 2)
+                        df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                        changed = True
+                        break
+                    if not tp1_done and lo <= tp1:
+                        tp1_done = True
+                        curr_st = "هدف 1 (SL على الدخول) 🎯"
+                        df.at[idx, "tp1_hit"] = True
+                        df.at[idx, "status"] = curr_st
+                        df.at[idx, "pnl_pct"] = round(0.5 * ((entry - tp1) / entry) * 100.0, 2)
+                        changed = True
+                    if lo <= tp2:
+                        pnl_tot = 0.5 * ((entry - tp1) / entry) * 100.0 + 0.5 * ((entry - tp2) / entry) * 100.0
+                        df.at[idx, "status"] = "هدف 2 ✅"
+                        df.at[idx, "exit_price"] = tp2
+                        df.at[idx, "pnl_pct"] = round(pnl_tot, 2)
+                        df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                        changed = True
+                        break
     if changed:
         save_trades(df)
     return df
 
 
-def format_pdl_telegram_alert(r: dict, regime: dict | None) -> str:
-    icon = "🟢" if r["direction"] == "شراء" else "🔴"
-    liq_tag = "PDL" if r["direction"] == "شراء" else "PDH"
-    align = classify_market_alignment(r["direction"], regime)
-    kz = " | 🔥 NY Killzone" if r["in_killzone"] else ""
-    return (
-        f"🎯 <b>[PDL/PDH] فرصة {r['grade']} — {r['symbol']}</b>\n"
-        f"{icon} الاتجاه: <b>{r['direction']}</b> (سحب {liq_tag}{kz})\n"
-        f"💵 السعر الآن: <code>{r['price']:.2f}</code>\n"
-        f"⭐ التقييم: <b>{r['score']}% ({r['grade']})</b> | {align}\n"
-        f"📥 الدخول: <code>{r['entry']:.2f}</code> | 🛑 الوقف: <code>{r['stop_loss']:.2f}</code>\n"
-        f"✅ الهدف ({'PDH' if r['direction']=='شراء' else 'PDL'}): <code>{r['target']:.2f}</code> | ⚖️ <b>1:{r['rr_ratio']}</b>"
+# ==============================================================================
+# رسم شارت SMC على 3 فريمات (Altair مدمج بدون مكتبات خارجية)
+# ==============================================================================
+def render_smc_chart(symbol: str, interval: str, title: str, setup: dict | None = None) -> None:
+    df = fetch_ohlcv(symbol, interval, period=("2y" if interval == "1d" else "60d"))
+    if df.empty:
+        st.warning(f"لا توجد بيانات كافية لرسم {symbol} ({interval})")
+        return
+    sub = df.tail(90).copy().reset_index()
+    tcol = sub.columns[0]
+    sub = sub.rename(columns={tcol: "Time"})
+    lr = 5 if interval in ("1d", "4h") else 3
+    smc = detect_structure_and_zones(df.tail(120), lr=lr)
+
+    base = alt.Chart(sub).encode(x=alt.X("Time:T", title=""))
+    wick = base.mark_rule(color="#94a3b8").encode(y=alt.Y("Low:Q", scale=alt.Scale(zero=False), title="السعر"), y2="High:Q")
+    body = base.mark_bar(size=5).encode(
+        y="Open:Q", y2="Close:Q",
+        color=alt.condition("datum.Close >= datum.Open", alt.value("#10b981"), alt.value("#ef4444")),
     )
+    layers = [wick, body]
+
+    if smc["prem_disc"]:
+        mid_df = pd.DataFrame([{"y": smc["prem_disc"]["mid"], "lbl": "50% Equil"}])
+        layers.append(alt.Chart(mid_df).mark_rule(color="#a855f7", strokeDash=[4, 4]).encode(y="y:Q"))
+
+    if setup and interval in ("4h", "15m", "30m", "1h"):
+        lvls = pd.DataFrame([
+            {"y": setup["entry"], "c": "#38bdf8"},
+            {"y": setup["stop_loss"], "c": "#ef4444"},
+            {"y": setup["target_1"], "c": "#22c55e"},
+            {"y": setup["target_2"], "c": "#16a34a"},
+        ])
+        layers.append(alt.Chart(lvls).mark_rule(strokeDash=[3, 3]).encode(y="y:Q", color=alt.Color("c:N", scale=None)))
+
+    chart = alt.layer(*layers).properties(height=280, title=title).interactive()
+    st.altair_chart(chart, use_container_width=True)
+
+
+# ==============================================================================
+# الاختبار التاريخي (Backtest 3+ سنوات)
+# ==============================================================================
+def run_3y_backtest(symbols_bt: list[str], sl_atr_mult: float) -> tuple[dict, pd.DataFrame]:
+    spy_1d = fetch_ohlcv("SPY", "1d", period="4y")
+    vix_1d = fetch_ohlcv("^VIX", "1d", period="4y")
+    if spy_1d.empty:
+        return {}, pd.DataFrame()
+    spy_ema50 = spy_1d["Close"].ewm(span=50, adjust=False).mean()
+    spy_ema200 = spy_1d["Close"].ewm(span=200, adjust=False).mean()
+
+    bt_trades = []
+    for sym in symbols_bt:
+        df = fetch_ohlcv(sym, "1d", period="4y")
+        if len(df) < 220:
+            continue
+        atr = compute_atr(df, 14)
+        sw_h, sw_l = find_swings(df, lr=5)
+        sw_h_dict = dict(sw_h)
+        sw_l_dict = dict(sw_l)
+        closes = df["Close"].values
+        opens = df["Open"].values
+        highs = df["High"].values
+        lows = df["Low"].values
+
+        last_trade_idx = -10
+        for i in range(60, len(df) - 15):
+            if i - last_trade_idx < 5:
+                continue
+            dt = df.index[i]
+            # فلتر SPY + VIX التاريخي
+            if dt in spy_1d.index:
+                s_c = float(spy_1d.loc[dt, "Close"])
+                s_50 = float(spy_ema50.loc[dt])
+                s_200 = float(spy_ema200.loc[dt])
+                spy_bull = s_c > s_50 > s_200
+                spy_bear = s_c < s_50 < s_200
+            else:
+                spy_bull = spy_bear = False
+            vix_ok = True
+            if dt in vix_1d.index and float(vix_1d.loc[dt, "Close"]) > 30.0:
+                vix_ok = False
+            if not vix_ok:
+                continue
+
+            # آخر قمة وقاع للـ Discount/Premium
+            prev_hs = [v for k, v in sw_h_dict.items() if k < i - 5]
+            prev_ls = [v for k, v in sw_l_dict.items() if k < i - 5]
+            if not prev_hs or not prev_ls:
+                continue
+            last_h, last_l = prev_hs[-1], prev_ls[-1]
+            if last_h <= last_l:
+                continue
+            mid = (last_h + last_l) / 2.0
+
+            # نموذج شراء سوينغ: BOS صاعد + تراجع داخل Discount عند آخر شمعة هابطة (OB)
+            direction = None
+            if spy_bull and closes[i] <= mid and closes[i] > opens[i]:
+                # ابحث عن OB هابط قريب
+                for b in range(i - 1, max(0, i - 15), -1):
+                    if closes[b] < opens[b]:
+                        ob_lo, ob_hi = float(lows[b]), float(max(opens[b], closes[b]))
+                        if ob_lo <= lows[i] <= ob_hi and closes[i] >= ob_lo:
+                            entry = float(closes[i])
+                            sl = ob_lo - sl_atr_mult * float(atr.iloc[i])
+                            if 0 < (entry - sl) / entry <= 0.025:
+                                tp1 = entry + 2.0 * (entry - sl)
+                                tp2 = max(last_h, entry * 1.035)
+                                if (tp2 - entry) / (entry - sl) >= 2.0 and ((tp2 - entry) / entry) >= 0.03:
+                                    direction = "شراء"
+                                    break
+            elif spy_bear and closes[i] >= mid and closes[i] < opens[i]:
+                for b in range(i - 1, max(0, i - 15), -1):
+                    if closes[b] > opens[b]:
+                        ob_lo, ob_hi = float(min(opens[b], closes[b])), float(highs[b])
+                        if ob_lo <= highs[i] <= ob_hi and closes[i] <= ob_hi:
+                            entry = float(closes[i])
+                            sl = ob_hi + sl_atr_mult * float(atr.iloc[i])
+                            if 0 < (sl - entry) / entry <= 0.025:
+                                tp1 = entry - 2.0 * (sl - entry)
+                                tp2 = min(last_l, entry * 0.965)
+                                if (entry - tp2) / (sl - entry) >= 2.0 and ((entry - tp2) / entry) >= 0.03:
+                                    direction = "بيع"
+                                    break
+            if not direction:
+                continue
+
+            last_trade_idx = i
+            tp1_hit = False
+            eff_sl = sl
+            r_mult = 0.0
+            pnl_pct = 0.0
+            risk_d = abs(entry - sl)
+            for f in range(i + 1, min(len(df), i + 25)):
+                fh, fl = float(highs[f]), float(lows[f])
+                if direction == "شراء":
+                    if fl <= eff_sl:
+                        r2 = (eff_sl - entry) / risk_d
+                        r_mult = (0.5 * ((tp1 - entry) / risk_d) + 0.5 * r2) if tp1_hit else -1.0
+                        pnl_pct = r_mult * ((risk_d / entry) * 100.0)
+                        break
+                    if not tp1_hit and fh >= tp1:
+                        tp1_hit = True
+                        eff_sl = entry
+                    if fh >= tp2:
+                        r_mult = 0.5 * ((tp1 - entry) / risk_d) + 0.5 * ((tp2 - entry) / risk_d)
+                        pnl_pct = r_mult * ((risk_d / entry) * 100.0)
+                        break
+                else:
+                    if fh >= eff_sl:
+                        r2 = (entry - eff_sl) / risk_d
+                        r_mult = (0.5 * ((entry - tp1) / risk_d) + 0.5 * r2) if tp1_hit else -1.0
+                        pnl_pct = r_mult * ((risk_d / entry) * 100.0)
+                        break
+                    if not tp1_hit and fl <= tp1:
+                        tp1_hit = True
+                        eff_sl = entry
+                    if fl <= tp2:
+                        r_mult = 0.5 * ((entry - tp1) / risk_d) + 0.5 * ((entry - tp2) / risk_d)
+                        pnl_pct = r_mult * ((risk_d / entry) * 100.0)
+                        break
+            else:
+                ex_p = float(closes[min(len(df) - 1, i + 24)])
+                r_mult = ((ex_p - entry) / risk_d) if direction == "شراء" else ((entry - ex_p) / risk_d)
+                pnl_pct = r_mult * ((risk_d / entry) * 100.0)
+
+            bt_trades.append({
+                "التاريخ": dt.strftime("%Y-%m-%d"),
+                "السهم": sym,
+                "الاتجاه": direction,
+                "الدخول": round(entry, 2),
+                "الستوب": round(sl, 2),
+                "الهدف 2": round(tp2, 2),
+                "العائد (R)": round(r_mult, 2),
+                "العائد (%)": round(pnl_pct, 2),
+            })
+
+    if not bt_trades:
+        return {"total": 0, "win_rate": 0.0, "avg_r": 0.0, "net_pct": 0.0, "max_dd": 0.0}, pd.DataFrame()
+
+    bt_df = pd.DataFrame(bt_trades).sort_values("التاريخ").reset_index(drop=True)
+    bt_df["رأس المال التراكمي (%)"] = bt_df["العائد (%)"].cumsum()
+    peak = bt_df["رأس المال التراكمي (%)"].cummax()
+    dd = bt_df["رأس المال التراكمي (%)"] - peak
+    summary = {
+        "total": len(bt_df),
+        "win_rate": round((bt_df["العائد (%)"] > 0).mean() * 100.0, 1),
+        "avg_r": round(float(bt_df["العائد (R)"].mean()), 2),
+        "net_pct": round(float(bt_df["العائد (%)"].sum()), 2),
+        "max_dd": round(float(dd.min()), 2),
+    }
+    return summary, bt_df
 
 
 # ==============================================================================
@@ -987,226 +1235,172 @@ def format_pdl_telegram_alert(r: dict, regime: dict | None) -> str:
 US_STOCKS_DEFAULT = "NVDA, AAPL, TSLA, MSFT, AMZN, META, GOOGL, CRWD, RDDT, XOM, ARM, FSLR, ANET, AVGO, LOW, SBUX, DLTR, CVX, SPCX, ADBE, SNDX, MRVL, KLAC, AEM, ZM, NUE, APD, QCOM, SHOP, ABNB, LYFT, SNOW, DOCU, CSCO, INTC"
 
 with st.sidebar:
-    st.header("⚙️ إعدادات ماسح سيولة الأمس")
-    if "pdl_tickers_box" not in st.session_state:
-        st.session_state["pdl_tickers_box"] = US_STOCKS_DEFAULT
+    st.header("⚙️ إعدادات CARLOS SWING 💰")
+    if "cs_tickers" not in st.session_state:
+        st.session_state["cs_tickers"] = US_STOCKS_DEFAULT
 
     if st.button("🔥 جلب أعلى 5 أسهم أمريكية صعوداً", use_container_width=True):
         top5 = fetch_top_us_gainers(5)
         if top5:
-            st.session_state["pdl_tickers_box"] = ", ".join(top5)
+            st.session_state["cs_tickers"] = ", ".join(top5)
             st.success(f"تم جلب: {', '.join(top5)}")
-        else:
-            st.warning("تعذّر الجلب الآن، حاول مرة أخرى.")
 
-    tickers_input = st.text_area("قائمة الأسهم الأمريكية", key="pdl_tickers_box", height=110)
+    tickers_input = st.text_area("قائمة الأسهم الأمريكية", key="cs_tickers", height=105)
     tickers = [t.strip().upper() for t in tickers_input.split(",") if t.strip()]
 
-    entry_tf = st.selectbox("فريم التنفيذ (MSS + FVG)", options=["15m", "5m"], index=0)
-    sl_buffer_pct = st.number_input("هامش أمان الستوب (%)", min_value=0.0, max_value=1.5, value=0.15, step=0.05)
-    min_rr = st.number_input("الحد الأدنى للعائد/المخاطرة (R:R)", min_value=1.0, max_value=5.0, value=1.5, step=0.5)
-    min_score = st.slider("الحد الأدنى لقوة الفرصة (%)", min_value=45, max_value=95, value=65, step=5)
-
-    auto_open_trades = st.checkbox("تسجيل الفرص المكتملة تلقائياً", value=True)
-    tg_alerts = st.checkbox("تنبيهات تيليجرام (A+ 80%+ فقط)", value=True)
-    auto_refresh = st.checkbox("تحديث تلقائي كل 60 ثانية", value=False)
-
-    if st.button("📩 اختبار إشعار تيليجرام", use_container_width=True):
-        ok, detail = send_telegram_detail("🎯 <b>[PDL/PDH] اختبار ناجح!</b>\nتم ربط شاشة سيولة الأمس ببوت التلغرام.")
-        if ok:
-            st.success(detail)
-        else:
-            st.error(detail)
+    confirm_tf = st.selectbox("فريم تأكيد الدخول (CHoCH/BOS)", options=["15m", "30m", "1h"], index=0)
+    sl_atr_mult = st.slider("هامش الستوب خلف OB (× ATR 4h)", 0.10, 0.25, 0.15, step=0.05)
+    account_size = st.number_input("رأس المال ($)", min_value=500.0, value=10000.0, step=500.0)
+    risk_pct = st.slider("نسبة المخاطرة للصفقة (%)", 0.5, 1.0, 1.0, step=0.25)
+    has_macro_event = st.checkbox("يوجد FOMC أو CPI خلال 24 ساعة (منع الدخول)", value=False)
+    auto_log = st.checkbox("تسجيل الصفقات المؤهلة تلقائياً", value=True)
+    tg_alerts = st.checkbox("إشعارات تيليجرام للفرص المؤهلة", value=False)
 
     _tok, _ = _get_gh_config()
     _ak, _ = _get_alpaca_config()
-    st.caption(
-        f"{'🟢 GitHub مفعّل' if _tok else '🟡 GitHub مؤقت'} | "
-        f"{'🟢 Alpaca لحظي' if _ak else '🟡 yfinance احتياطي'}"
-    )
-    run_scan = st.button("🔍 فحص الفرص الآن", type="primary", use_container_width=True)
+    st.caption(f"{'🟢 GitHub مفعّل' if _tok else '🟡 GitHub مؤقت'} | {'🟢 Alpaca لحظي' if _ak else '🟡 yfinance احتياطي'}")
+    run_scan = st.button("🔍 فحص صفقات السوينغ الآن", type="primary", use_container_width=True)
 
 
 # ==============================================================================
-# تشغيل الفحص وتحديث الصفقات
+# التشغيل وتحديث الصفقات
 # ==============================================================================
-if run_scan or auto_refresh or "mss_scan_results" not in st.session_state:
-    with st.spinner("⚡ جاري فحص سحب PDL/PDH ونموذج MSS + FVG وحالة السوق..."):
-        regime_now = compute_market_regime()
+trades_df = update_swing_trades(account_size)
+risk_state = get_risk_state(trades_df, account_size)
+
+if run_scan or "cs_scan_results" not in st.session_state:
+    with st.spinner("⚡ جاري تحليل السياق الأسبوعي/اليومي و OB/FVG و GEX و VIX..."):
+        macro_now = compute_swing_macro_regime()
         with ThreadPoolExecutor(max_workers=6) as ex:
-            nested = list(ex.map(lambda s: analyze_pdl_pdh_mss_fvg(s, entry_tf, sl_buffer_pct, min_rr, min_score), tickers))
+            nested = list(
+                ex.map(
+                    lambda s: analyze_carlos_swing(
+                        s, confirm_tf, macro_now, account_size, risk_pct,
+                        risk_state["reduce_after_streak"], sl_atr_mult, has_macro_event,
+                    ),
+                    tickers,
+                )
+            )
         scan_list = [item for sub in nested for item in sub]
-        scan_list.sort(key=lambda x: (x["signal_active"], x["setup_valid"], x["score"]), reverse=True)
+        scan_list.sort(key=lambda x: (x["eligible"], x["score_10"], x["rr_ratio"]), reverse=True)
 
-        if auto_open_trades:
-            for r in scan_list:
-                if r["setup_valid"]:
-                    init_st = "نشطة" if r["in_fvg"] else "بانتظار الدخول ⏳"
-                    add_trade(
-                        r["symbol"], r["direction"],
-                        classify_market_alignment(r["direction"], regime_now),
-                        r["killzone_lbl"], r["htf_aligned"],
-                        r["pdl"], r["pdh"], r["fvg_zone"], r["score"],
-                        r["entry"], r["stop_loss"], r["target"], r["rr_ratio"],
-                        initial_status=init_st,
-                    )
+        if auto_log and not risk_state["halted_reason"]:
+            for it in scan_list:
+                if it["eligible"]:
+                    init_st = "نشطة" if (it["in_ob_now"] and it["en_confirm"]) else "بانتظار الدخول ⏳"
+                    add_trade(it, classify_market_alignment(it["direction"], macro_now), init_st)
 
         if tg_alerts and _get_telegram_config()[0]:
-            sent_keys = st.session_state.setdefault("pdl_tg_sent", set())
-            for r in scan_list:
-                if r["setup_valid"] and r["score"] >= 80:
-                    akey = f"{r['symbol']}|{r['direction']}|{r['fvg_zone']}"
-                    if akey not in sent_keys:
-                        if send_telegram_message(format_pdl_telegram_alert(r, regime_now)):
-                            sent_keys.add(akey)
+            sent = st.session_state.setdefault("cs_tg_sent", set())
+            for it in scan_list:
+                if it["eligible"] and it["score_10"] >= 8:
+                    k = f"{it['symbol']}|{it['direction']}|{it['ob_zone_str']}"
+                    if k not in sent:
+                        msg = (
+                            f"💰 <b>CARLOS SWING — {it['symbol']} ({it['direction']})</b>\n"
+                            f"⭐ التقييم: <b>{it['score_10']}/10</b> ({it['size_label']})\n"
+                            f"📥 الدخول: <code>{it['entry']}</code> | 🛑 الوقف: <code>{it['stop_loss']}</code> ({it['sl_pct']}%)\n"
+                            f"✅ هدف 1: <code>{it['target_1']}</code> | هدف 2: <code>{it['target_2']}</code> (+{it['tp2_pct']}%)\n"
+                            f"📦 الحجم: <b>{it['shares']} سهم</b> (مخاطرة ${it['risk_usd']})"
+                        )
+                        if send_telegram_message(msg):
+                            sent.add(k)
 
-        st.session_state["mss_scan_results"] = scan_list
-        st.session_state["mss_market_regime"] = regime_now
-        st.session_state["mss_last_update"] = datetime.now().strftime("%H:%M:%S")
+        st.session_state["cs_scan_results"] = scan_list
+        st.session_state["cs_macro"] = macro_now
+        st.session_state["cs_last_update"] = datetime.now().strftime("%H:%M:%S")
 
-trades_df = update_active_trades_status()
-scan_results = st.session_state.get("mss_scan_results", [])
-regime = st.session_state.get("mss_market_regime")
+scan_results = st.session_state.get("cs_scan_results", [])
+macro = st.session_state.get("cs_macro")
 
-tab1, tab2, tab3 = st.tabs([
-    "1️⃣ فرص سيولة الأمس (PDL/PDH)",
-    "2️⃣ متابعة الصفقات النشطة والمعلّقة",
-    "3️⃣ التقرير الأسبوعي والمقارنات",
+tab1, tab2, tab3, tab4 = st.tabs([
+    "1️⃣ الفحص المباشر والشارت",
+    "2️⃣ سجل الصفقات والتتبع",
+    "3️⃣ الإحصائيات (بنمط CARLOS TERMINAL)",
+    "4️⃣ الاختبار التاريخي (3+ سنوات)",
 ])
 
 with tab1:
-    if regime:
-        gex = regime["gex"]
-        walls = f" | Put Wall: {gex['put_wall']:.0f} / Call Wall: {gex['call_wall']:.0f}" if gex.get("call_wall") and gex.get("put_wall") else ""
+    if macro:
+        spy, qqq = macro["spy"], macro["qqq"]
+        sg, qg = spy["gex"], qqq["gex"]
         st.markdown(
             f"""
-            <div class="regime-card">
-                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
-                    <strong>🧭 حالة السوق العامة: <span class="{regime['verdict_cls']}">{regime['verdict']}</span></strong>
-                    <span class="pill-purple">ترجيح الشراء: {regime['buy_pct']}%</span>
+            <div class="swing-card" style="border-color:#334155;">
+                <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
+                    <strong>🧭 لوحة السوق الكلية (يومي + GEX)</strong>
+                    <span>{"🛑 " + risk_state["halted_reason"] if risk_state["halted_reason"] else "✅ إدارة المخاطرة تسمح بالدخول"}</span>
                 </div>
-                <div style="font-size:0.9rem; color:#cbd5e1;">
-                    <b>SPY:</b> {regime['spy_price']:.2f} ({regime['spy_lbl']}) &nbsp;|&nbsp;
-                    <b>QQQ:</b> {regime['qqq_price']:.2f} ({regime['qqq_lbl']}) &nbsp;|&nbsp;
-                    <b>VIX:</b> {regime['vix_lbl']} &nbsp;|&nbsp;
-                    <b>SPY GEX:</b> {gex['label']}{walls}
+                <div style="font-size:0.9rem; color:#cbd5e1; line-height:1.8;">
+                    <b>SPY ({spy['price']}):</b> {spy['trend']} | GEX: {sg['label']} (Flip: {sg['gamma_flip']} / PW: {sg['put_wall']} / CW: {sg['call_wall']})<br>
+                    <b>QQQ ({qqq['price']}):</b> {qqq['trend']} | GEX: {qg['label']} (Flip: {qg['gamma_flip']} / PW: {qg['put_wall']} / CW: {qg['call_wall']})<br>
+                    <b>VIX:</b> {macro['vix_lbl']} &nbsp;|&nbsp;
+                    <b>مفتوحة:</b> {risk_state['open_cnt']}/3 ({risk_state['open_risk_pct']}%) &nbsp;|&nbsp;
+                    <b>عائد اليوم/الأسبوع:</b> {risk_state['daily_pnl_pct']:+.2f}% / {risk_state['weekly_pnl_pct']:+.2f}%
+                    {"&nbsp;|&nbsp; ⚠️ تخفيض 50% (3 خسائر متتالية)" if risk_state["reduce_after_streak"] else ""}
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-    valid_list = [r for r in scan_results if r["setup_valid"]]
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("الأسهم المفحوصة", len(tickers))
-    c2.metric("فرص مكتملة الشروط", len(valid_list))
-    c3.metric("شراء (PDL) / بيع (PDH)", f"{sum(1 for r in valid_list if r['direction']=='شراء')} 🟢 / {sum(1 for r in valid_list if r['direction']=='بيع')} 🔴")
-    c4.metric("آخر تحديث", st.session_state.get("mss_last_update", "-"))
+    eligible_list = [r for r in scan_results if r["eligible"]]
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("الأسهم المفحوصة", len(tickers))
+    m2.metric("فرص سوينغ مؤهلة", len(eligible_list))
+    m3.metric("فرص A+ (8–10/10)", sum(1 for r in eligible_list if r["score_10"] >= 8))
+    m4.metric("آخر تحديث", st.session_state.get("cs_last_update", "-"))
 
-    show_only_valid = st.checkbox("إظهار الفرص المكتملة الشروط فقط", value=False)
-    rows_to_show = valid_list if show_only_valid else scan_results
+    show_only_elig = st.checkbox("إظهار الفرص المؤهلة فقط (6+/10 ومستوفية للشروط)", value=False)
+    rows_show = eligible_list if show_only_elig else scan_results
 
-    if not rows_to_show:
-        st.info("لا توجد فرص سحب PDL أو PDH مرصودة حالياً ضمن الإعدادات.")
+    if not rows_show:
+        st.info("لا توجد فرص سوينغ مطابقة لشروط Discount/Premium و OB+FVG حالياً.")
     else:
-        for r in rows_to_show:
-            with st.container(border=True):
-                cols = st.columns(5)
-                with cols[0]:
-                    dir_pill = "<span class='pill-green'>شراء (PDL)</span>" if r["direction"] == "شراء" else "<span class='pill-red'>بيع (PDH)</span>"
-                    st.markdown(f"### {r['symbol']} {dir_pill}", unsafe_allow_html=True)
-                    st.caption(f"السعر: **${r['price']}**")
-                    if r["signal_active"]:
-                        st.markdown("<span class='pill-green'>🚀 داخل FVG الآن</span>", unsafe_allow_html=True)
-                    elif r["near_fvg"]:
-                        st.markdown("<span class='pill-gold'>🔔 قرب FVG</span>", unsafe_allow_html=True)
-                    if r["in_killzone"]:
-                        st.markdown("<span class='pill-purple'>🔥 NY Open Killzone</span>", unsafe_allow_html=True)
-                with cols[1]:
-                    pill_cls = "pill-green" if r["score"] >= 80 else ("pill-gold" if r["score"] >= 65 else "pill-red")
-                    align_lbl = classify_market_alignment(r["direction"], regime)
-                    st.markdown(
-                        f"<span class='{pill_cls}'>قوة الصفقة: {r['score']}% ({r['grade']})</span><br>"
-                        f"<small>{align_lbl} | PDL: ${r['pdl']} | PDH: ${r['pdh']}</small>",
-                        unsafe_allow_html=True,
-                    )
-                    st.progress(r["score"] / 100)
-                    st.caption(" | ".join(r["reasons"]))
-                with cols[2]:
-                    liq_lbl = "سحب PDL" if r["direction"] == "شراء" else "سحب PDH"
-                    b1 = f"<span class='{'pill-green' if r['swept_liq'] else 'pill-neutral'}'>{liq_lbl}</span>"
-                    b2 = f"<span class='{'pill-green' if r['mss_confirmed'] else 'pill-neutral'}'>كسر MSS</span>"
-                    b3 = f"<span class='{'pill-green' if r['in_fvg'] else 'pill-neutral'}'>ملامسة FVG</span>"
-                    st.markdown(f"**مراحل النموذج ({entry_tf}):**<br>{b1} {b2} {b3}", unsafe_allow_html=True)
-                    st.caption(f"FVG: {r['fvg_zone']}")
-                with cols[3]:
-                    if r["stop_loss"] is not None:
-                        tgt_name = "PDH" if r["direction"] == "شراء" else "PDL"
-                        st.markdown(
-                            f"دخول: **${r['entry']}** | ستوب: **${r['stop_loss']}**<br>"
-                            f"الهدف ({tgt_name}): **${r['target']}**<br>"
-                            f"العائد/المخاطرة: **1:{r['rr_ratio']}**",
-                            unsafe_allow_html=True,
-                        )
-                    else:
-                        st.markdown(
-                            f"الهدف: **${r['target']}**<br>"
-                            f"<small>⏳ بانتظار اكتمال MSS و FVG</small>",
-                            unsafe_allow_html=True,
-                        )
-                with cols[4]:
-                    if r["stop_loss"] is not None:
-                        if st.button("➕ متابعة الصفقة", key=f"open_{r['symbol']}_{r['direction']}", use_container_width=True):
-                            add_trade(
-                                r["symbol"], r["direction"],
-                                classify_market_alignment(r["direction"], regime),
-                                r["killzone_lbl"], r["htf_aligned"],
-                                r["pdl"], r["pdh"], r["fvg_zone"], r["score"],
-                                r["entry"], r["stop_loss"], r["target"], r["rr_ratio"],
-                                initial_status=("نشطة" if r["in_fvg"] else "بانتظار الدخول ⏳"),
-                            )
-                            st.success(f"تمت إضافة {r['symbol']} ({r['direction']})")
-                            st.rerun()
+        for r in rows_show:
+            dir_pill = "<span class='pill-green'>شراء سوينغ</span>" if r["direction"] == "شراء" else "<span class='pill-red'>بيع سوينغ</span>"
+            sc_pill = f"<span class='{'pill-purple' if r['score_10']>=8 else ('pill-gold' if r['score_10']>=6 else 'pill-red')}'>{r['score_10']}/10 — {r['size_label']}</span>"
+            align_lbl = classify_market_alignment(r["direction"], macro)
+            gx = r["gex"]
+            gex_txt = f"{gx['label']} | Flip:{gx['gamma_flip']} | PW:{gx['put_wall']} | CW:{gx['call_wall']}" if gx["available"] else "غير متاح"
+            warn_txt = "⚠️ أرباح خلال 24 ساعة (ممنوع)" if r["earn_24h"] else ("⚠️ فلتر السوق/المخاطرة يمنع" if not r["eligible"] else "✅ جاهزة للتنفيذ")
+
+            st.markdown(
+                f"""
+                <div class="swing-card" style="border-color:{'#10b981' if r['eligible'] else '#334155'};">
+                    <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+                        <strong style="font-size:1.08rem;">{r['symbol']} — السعر: ${r['price']}</strong>
+                        <div>{dir_pill} {sc_pill} <span class="pill-neutral">{align_lbl}</span></div>
+                    </div>
+                    <div style="font-size:0.9rem; color:#cbd5e1; line-height:1.8;">
+                        <b>النقاط:</b> {r['pts_detail']}<br>
+                        <b>منطقة OB (4h):</b> <code>{r['ob_zone_str']}</code> | <b>FVG:</b> <code>{r['fvg_zone_str']}</code> | <b>GEX السهم:</b> {gex_txt}<br>
+                        <b>الدخول (50% OB):</b> <code>${r['entry']}</code> | <b>الستوب:</b> <code>${r['stop_loss']}</code> ({r['sl_pct']}%) |
+                        <b>هدف 1 (50%+BE):</b> <code>${r['target_1']}</code> | <b>هدف 2:</b> <code>${r['target_2']}</code> (+{r['tp2_pct']}%) |
+                        <b>R:R:</b> <b>1:{r['rr_ratio']}</b><br>
+                        <b>الحجم المقترح:</b> <b>{r['shares']} سهم</b> (مخاطرة ${r['risk_usd']}) &nbsp;|&nbsp; <b>الحالة:</b> {warn_txt}
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+    st.subheader("📈 رسم هيكل SMC ومناطق OB/FVG على الفريمات الثلاثة")
+    chart_sym = st.selectbox("اختر سهماً للرسم:", options=tickers, index=0)
+    matched_setup = next((x for x in scan_results if x["symbol"] == chart_sym), None)
+    c_ch1, c_ch2, c_ch3 = st.columns(3)
+    with c_ch1:
+        render_smc_chart(chart_sym, "1d", f"{chart_sym} — السياق اليومي (1D)", matched_setup)
+    with c_ch2:
+        render_smc_chart(chart_sym, "4h", f"{chart_sym} — منطقة الدخول (4H)", matched_setup)
+    with c_ch3:
+        render_smc_chart(chart_sym, confirm_tf, f"{chart_sym} — تأكيد الدخول ({confirm_tf})", matched_setup)
 
 with tab2:
-    live_df = trades_df[trades_df["status"].isin(["نشطة", "بانتظار الدخول ⏳"])]
-    if live_df.empty:
-        st.info("لا توجد صفقات نشطة أو بانتظار الدخول حالياً.")
+    if trades_df.empty:
+        st.info("لا توجد صفقات مسجلة في سجل CARLOS SWING بعد.")
     else:
-        for _, row in live_df.iterrows():
-            live_p = get_live_price(row["symbol"]) or float(row["entry"])
-            entry = float(row["entry"])
-            sl = float(row["stop_loss"])
-            target = float(row["target"])
-            direction = str(row["direction"]) or "شراء"
-            pnl = round((((live_p - entry) / entry) if direction == "شراء" else ((entry - live_p) / entry)) * 100, 2)
-
-            with st.container(border=True):
-                c_a, c_b, c_c, c_d = st.columns(4)
-                with c_a:
-                    st.markdown(f"### {row['symbol']} ({direction})")
-                    st.caption(f"الحالة: **{row['status']}** | قوة: **{row['score']}%** | {row['market_align']}")
-                    st.caption(f"الفتح: {row['open_time']}")
-                with c_b:
-                    st.markdown(
-                        f"السعر الآن: **${live_p}** ({pnl:+.2f}%)<br>"
-                        f"الدخول: **${entry}** | الستوب: **${sl}**",
-                        unsafe_allow_html=True,
-                    )
-                with c_c:
-                    denom = max(abs(target - sl), 0.01)
-                    prog = (live_p - sl) / denom if direction == "شراء" else (sl - live_p) / denom
-                    st.markdown(f"الهدف: **${target}**")
-                    st.progress(min(max(prog, 0.0), 1.0), text="التقدم نحو الهدف")
-                with c_d:
-                    if st.button("إغلاق يدوي 🔒", key=f"close_{row['id']}", use_container_width=True):
-                        all_df = load_trades()
-                        all_df.loc[all_df["id"] == row["id"], ["status", "exit_price", "close_time", "pnl_pct"]] = [
-                            "إغلاق يدوي", live_p, datetime.now().strftime("%Y-%m-%d %H:%M"), pnl,
-                        ]
-                        save_trades(all_df)
-                        st.rerun()
-
+        st.dataframe(trades_df.sort_values(by="id", ascending=False), use_container_width=True, hide_index=True)
 
 def _build_breakdown(df_closed: pd.DataFrame, col: str, title: str) -> pd.DataFrame:
     if df_closed.empty:
@@ -1218,69 +1412,63 @@ def _build_breakdown(df_closed: pd.DataFrame, col: str, title: str) -> pd.DataFr
         wins = int((grp["pnl_pct"] > 0).sum())
         wr = (wins / tot * 100.0) if tot > 0 else 0.0
         pnl = float(grp["pnl_pct"].sum())
-        rows.append({
-            title: lbl, "المغلقة": tot, "الرابحة": wins,
-            "نسبة النجاح": f"{wr:.1f}%", "صافي العائد": f"{pnl:+.2f}%",
-        })
+        rows.append({title: lbl, "المغلقة": tot, "الرابحة": wins, "نسبة النجاح": f"{wr:.1f}%", "صافي العائد": f"{pnl:+.2f}%"})
     return pd.DataFrame(rows).sort_values(by="المغلقة", ascending=False)
-
 
 with tab3:
     if trades_df.empty:
-        st.info("سجل الصفقات فارغ حالياً.")
+        st.info("لا توجد بيانات كافية للإحصائيات الأسبوعية بعد.")
     else:
         trades_df["open_dt"] = pd.to_datetime(trades_df["open_time"], errors="coerce")
         week_df = trades_df[trades_df["open_dt"] >= (datetime.now() - timedelta(days=7))].copy()
-        non_closed = {"نشطة", "بانتظار الدخول ⏳", "ملغاة (فاتت) ⚪"}
+        non_closed = {"نشطة", "بانتظار الدخول ⏳", "ملغاة (كسر OB) ⚪", "هدف 1 (SL على الدخول) 🎯"}
         closed_w = week_df[~week_df["status"].isin(non_closed)].copy()
 
-        pending_cnt = int((week_df["status"] == "بانتظار الدخول ⏳").sum())
-        active_cnt = int((week_df["status"] == "نشطة").sum())
-        missed_cnt = int((week_df["status"] == "ملغاة (فاتت) ⚪").sum())
-
         wins_w = closed_w[closed_w["pnl_pct"] > 0]
-        win_rate_w = (len(wins_w) / len(closed_w) * 100.0) if len(closed_w) > 0 else 0.0
-        pnl_w = float(closed_w["pnl_pct"].sum()) if len(closed_w) > 0 else 0.0
+        win_rate = (len(wins_w) / len(closed_w) * 100.0) if len(closed_w) > 0 else 0.0
+        total_pnl = float(closed_w["pnl_pct"].sum()) if len(closed_w) > 0 else 0.0
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("صفقات آخر 7 أيام", len(week_df))
-        m2.metric("المغلقة الفعلية", len(closed_w))
-        m3.metric("نسبة النجاح الأسبوعية", f"{win_rate_w:.1f}%")
-        m4.metric("صافي عائد الأسبوع (%)", f"{pnl_w:+.2f}%")
-        st.caption(f"⏳ بانتظار الدخول: {pending_cnt}  |  🟢 نشطة حالياً: {active_cnt}  |  ⚪ ملغاة (فاتت): {missed_cnt}")
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("صفقات الأسبوع", len(week_df))
+        s2.metric("الصفقات المغلقة الفعلية", len(closed_w))
+        s3.metric("نسبة النجاح (Win Rate)", f"{win_rate:.1f}%")
+        s4.metric("صافي العائد (%)", f"{total_pnl:+.2f}%")
+
+        st.caption(
+            f"⏳ بانتظار الدخول: {int((week_df['status']=='بانتظار الدخول ⏳').sum())}  |  "
+            f"🟢 نشطة: {int(week_df['status'].isin(['نشطة','هدف 1 (SL على الدخول) 🎯']).sum())}  |  "
+            f"⚪ ملغاة (كسر OB): {int((week_df['status']=='ملغاة (كسر OB) ⚪').sum())}"
+        )
 
         if not closed_w.empty:
-            c_t1, c_t2 = st.columns(2)
-            with c_t1:
-                st.subheader("🧭 مع الاتجاه vs عكس الاتجاه")
-                st.dataframe(_build_breakdown(closed_w, "market_align", "التوافق مع السوق"), use_container_width=True, hide_index=True)
-            with c_t2:
-                st.subheader("⭐ مقارنة التقييم (A+ مقابل B)")
-                closed_w["grade_bucket"] = closed_w["score"].apply(
-                    lambda s: "A+ (80%+)" if int(s) >= 80 else ("B (65-79%)" if int(s) >= 65 else "C (<65%)")
+            st.subheader("🧭 مقارنة الأداء: مع اتجاه السوق vs عكس الاتجاه")
+            st.dataframe(_build_breakdown(closed_w, "market_align", "التوافق مع السوق"), use_container_width=True, hide_index=True)
+
+            c_l, c_r = st.columns(2)
+            with c_l:
+                st.subheader("⭐ مقارنة التقييم (8–10 مقابل 6–7)")
+                closed_w["grade_bucket"] = closed_w["score_10"].apply(
+                    lambda s: "كامل (8-10)" if int(s) >= 8 else ("نصف حجم (6-7)" if int(s) >= 6 else "أقل من 6")
                 )
                 st.dataframe(_build_breakdown(closed_w, "grade_bucket", "التقييم"), use_container_width=True, hide_index=True)
-
-            c_t3, c_t4 = st.columns(2)
-            with c_t3:
-                st.subheader("🎯 شراء (PDL) مقابل بيع (PDH)")
+            with c_r:
+                st.subheader("📈 مقارنة الاتجاه (شراء vs بيع)")
                 st.dataframe(_build_breakdown(closed_w, "direction", "الاتجاه"), use_container_width=True, hide_index=True)
-            with c_t4:
-                st.subheader("🔥 تأثير توقيت NY Open Killzone")
-                st.dataframe(_build_breakdown(closed_w, "killzone_ok", "NY Killzone"), use_container_width=True, hide_index=True)
 
-        st.subheader("📋 سجل صفقات نموذج (PDL/PDH + MSS + FVG)")
-        edited_df = st.data_editor(
-            trades_df.drop(columns=["open_dt"], errors="ignore").sort_values(by="id", ascending=False),
-            use_container_width=True,
-            hide_index=True,
-            disabled=[c for c in TRADE_COLUMNS if c != "notes"],
-            key="mss_journal_editor",
-        )
-        if st.button("💾 حفظ الملاحظات"):
-            save_trades(edited_df)
-            st.success("تم حفظ ملاحظاتك في السجل.")
-
-if auto_refresh:
-    time.sleep(60)
-    st.rerun()
+with tab4:
+    st.subheader("🧪 الاختبار التاريخي لـ CARLOS SWING (3+ سنوات)")
+    bt_syms = st.multiselect("اختر الأسهم للاختبار التاريخي:", options=tickers, default=tickers[:8])
+    if st.button("▶️ تشغيل الاختبار التاريخي (3+ سنوات)", type="primary"):
+        with st.spinner("⏳ جاري محاكاة 3+ سنوات من البيانات اليومية وفلتر SPY + VIX..."):
+            bt_summary, bt_df = run_3y_backtest(bt_syms, sl_atr_mult)
+        if not bt_summary or bt_summary["total"] == 0:
+            st.warning("لم تتولد صفقات مطابقة للشروط في الفترة المختارة.")
+        else:
+            b1, b2, b3, b4, b5 = st.columns(5)
+            b1.metric("إجمالي الصفقات", bt_summary["total"])
+            b2.metric("نسبة النجاح", f"{bt_summary['win_rate']}%")
+            b3.metric("متوسط العائد/المخاطرة", f"1:{bt_summary['avg_r']}")
+            b4.metric("صافي العائد (%)", f"{bt_summary['net_pct']:+.2f}%")
+            b5.metric("أقصى تراجع (Max DD)", f"{bt_summary['max_dd']:.2f}%")
+            st.line_chart(bt_df.set_index("التاريخ")["رأس المال التراكمي (%)"])
+            st.dataframe(bt_df, use_container_width=True, hide_index=True)
