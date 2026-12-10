@@ -1320,6 +1320,11 @@ tab1, tab2, tab3, tab4 = st.tabs([
 ])
 
 with tab1:
+    if st.button("🔄 تحديث وفحص صفقات السوينغ الآن", key="top_refresh_swing", use_container_width=True):
+        st.cache_data.clear()
+        st.session_state.pop("cs_scan_results", None)
+        st.rerun()
+
     if macro:
         spy, qqq = macro["spy"], macro["qqq"]
         sg, qg = spy["gex"], qqq["gex"]
