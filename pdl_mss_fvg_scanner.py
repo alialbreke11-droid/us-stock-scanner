@@ -8,7 +8,6 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
-import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -447,7 +446,7 @@ def compute_symbol_gex(symbol: str, spot: float) -> dict:
         net_by_strike: dict[float, float] = {}
         has_data = False
 
-        for exp_str in exps[:2]:
+        for exp_str in exps[:3]:
             try:
                 exp_dt = datetime.strptime(exp_str, "%Y-%m-%d") + timedelta(hours=21)
                 t_years = max((exp_dt - now_dt).total_seconds() / (365.0 * 86400.0), 1.0 / 365.0)
@@ -915,6 +914,13 @@ def analyze_carlos_swing(
                 "earn_date": earn_date,
                 "event_blocked": event_blocked,
                 "idx_allowed": idx_allowed,
+                "block_reason": (
+                    f"أرباح قريبة ({earn_date})" if earn_24h else (
+                    "حظر FOMC/CPI مفعّل" if has_macro_event_24h else (
+                    "اتجاه SPY/QQQ يمنع" if not idx_allowed else (
+                    "التقييم أقل من 6/10" if score_10 < 6 else (
+                    "الستوب أكبر من المخاطرة" if shares <= 0 else ""))))
+                ),
                 "eligible": (score_10 >= 6 and total_mult > 0 and shares > 0),
                 "pts_detail": f"أسبوعي/يومي:{pts_htf} | SPY/QQQ:{pts_idx} | VIX:{pts_vix} | Sweep:{pts_swp} | OB+FVG:{pts_ovl} | GEX:{pts_gex} | تأكيد:{pts_en}",
             })
@@ -1034,45 +1040,6 @@ def update_swing_trades(account_size: float) -> pd.DataFrame:
     if changed:
         save_trades(df)
     return df
-
-
-# ==============================================================================
-# رسم شارت SMC على 3 فريمات (Altair مدمج بدون مكتبات خارجية)
-# ==============================================================================
-def render_smc_chart(symbol: str, interval: str, title: str, setup: dict | None = None) -> None:
-    df = fetch_ohlcv(symbol, interval, period=("2y" if interval == "1d" else "60d"))
-    if df.empty:
-        st.warning(f"لا توجد بيانات كافية لرسم {symbol} ({interval})")
-        return
-    sub = df.tail(90).copy().reset_index()
-    tcol = sub.columns[0]
-    sub = sub.rename(columns={tcol: "Time"})
-    lr = 5 if interval in ("1d", "4h") else 3
-    smc = detect_structure_and_zones(df.tail(120), lr=lr)
-
-    base = alt.Chart(sub).encode(x=alt.X("Time:T", title=""))
-    wick = base.mark_rule(color="#94a3b8").encode(y=alt.Y("Low:Q", scale=alt.Scale(zero=False), title="السعر"), y2="High:Q")
-    body = base.mark_bar(size=5).encode(
-        y="Open:Q", y2="Close:Q",
-        color=alt.condition("datum.Close >= datum.Open", alt.value("#10b981"), alt.value("#ef4444")),
-    )
-    layers = [wick, body]
-
-    if smc["prem_disc"]:
-        mid_df = pd.DataFrame([{"y": smc["prem_disc"]["mid"], "lbl": "50% Equil"}])
-        layers.append(alt.Chart(mid_df).mark_rule(color="#a855f7", strokeDash=[4, 4]).encode(y="y:Q"))
-
-    if setup and interval in ("4h", "15m", "30m", "1h"):
-        lvls = pd.DataFrame([
-            {"y": setup["entry"], "c": "#38bdf8"},
-            {"y": setup["stop_loss"], "c": "#ef4444"},
-            {"y": setup["target_1"], "c": "#22c55e"},
-            {"y": setup["target_2"], "c": "#16a34a"},
-        ])
-        layers.append(alt.Chart(lvls).mark_rule(strokeDash=[3, 3]).encode(y="y:Q", color=alt.Color("c:N", scale=None)))
-
-    chart = alt.layer(*layers).properties(height=280, title=title).interactive()
-    st.altair_chart(chart, use_container_width=True)
 
 
 # ==============================================================================
@@ -1314,7 +1281,7 @@ scan_results = st.session_state.get("cs_scan_results", [])
 macro = st.session_state.get("cs_macro")
 
 tab1, tab2, tab3, tab4 = st.tabs([
-    "1️⃣ الفحص المباشر والشارت",
+    "1️⃣ الفحص المباشر ولوحة السوق",
     "2️⃣ سجل الصفقات والتتبع",
     "3️⃣ الإحصائيات (بنمط CARLOS TERMINAL)",
     "4️⃣ الاختبار التاريخي (3+ سنوات)",
@@ -1324,25 +1291,26 @@ with tab1:
     if macro:
         spy, qqq = macro["spy"], macro["qqq"]
         sg, qg = spy["gex"], qqq["gex"]
-        st.markdown(
-            f"""
-            <div class="swing-card" style="border-color:#334155;">
-                <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:6px;">
-                    <strong>🧭 لوحة السوق الكلية (يومي + GEX)</strong>
-                    <span>{"🛑 " + risk_state["halted_reason"] if risk_state["halted_reason"] else "✅ إدارة المخاطرة تسمح بالدخول"}</span>
-                </div>
-                <div style="font-size:0.9rem; color:#cbd5e1; line-height:1.8;">
-                    <b>SPY ({spy['price']}):</b> {spy['trend']} | GEX: {sg['label']} (Flip: {sg['gamma_flip']} / PW: {sg['put_wall']} / CW: {sg['call_wall']})<br>
-                    <b>QQQ ({qqq['price']}):</b> {qqq['trend']} | GEX: {qg['label']} (Flip: {qg['gamma_flip']} / PW: {qg['put_wall']} / CW: {qg['call_wall']})<br>
-                    <b>VIX:</b> {macro['vix_lbl']} &nbsp;|&nbsp;
-                    <b>مفتوحة:</b> {risk_state['open_cnt']}/3 ({risk_state['open_risk_pct']}%) &nbsp;|&nbsp;
-                    <b>عائد اليوم/الأسبوع:</b> {risk_state['daily_pnl_pct']:+.2f}% / {risk_state['weekly_pnl_pct']:+.2f}%
-                    {"&nbsp;|&nbsp; ⚠️ تخفيض 50% (3 خسائر متتالية)" if risk_state["reduce_after_streak"] else ""}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        def _gex_summary(g: dict) -> str:
+            if not g.get("available"):
+                return "غير متاح"
+            return f"{g['label']} (Flip: {g['gamma_flip']} / PW: {g['put_wall']} / CW: {g['call_wall']})"
+
+        risk_badge = f"🛑 {risk_state['halted_reason']}" if risk_state["halted_reason"] else "✅ إدارة المخاطرة تسمح بالدخول"
+        streak_txt = " | ⚠️ تخفيض 50% (3 خسائر متتالية)" if risk_state["reduce_after_streak"] else ""
+        macro_html = (
+            "<div class='swing-card' style='border-color:#334155;'>"
+            "<div style='display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:6px;'>"
+            f"<strong>🧭 لوحة السوق الكلية (يومي + GEX)</strong><span>{risk_badge}</span></div>"
+            "<div style='font-size:0.9rem; color:#cbd5e1; line-height:1.8;'>"
+            f"<b>SPY ({spy['price']}):</b> {spy['trend']} | GEX: {_gex_summary(sg)}<br>"
+            f"<b>QQQ ({qqq['price']}):</b> {qqq['trend']} | GEX: {_gex_summary(qg)}<br>"
+            f"<b>VIX:</b> {macro['vix_lbl']} &nbsp;|&nbsp; "
+            f"<b>مفتوحة:</b> {risk_state['open_cnt']}/3 ({risk_state['open_risk_pct']}%) &nbsp;|&nbsp; "
+            f"<b>عائد اليوم/الأسبوع:</b> {risk_state['daily_pnl_pct']:+.2f}% / {risk_state['weekly_pnl_pct']:+.2f}%{streak_txt}"
+            "</div></div>"
         )
+        st.markdown(macro_html, unsafe_allow_html=True)
 
     eligible_list = [r for r in scan_results if r["eligible"]]
     m1, m2, m3, m4 = st.columns(4)
@@ -1363,7 +1331,7 @@ with tab1:
             align_lbl = classify_market_alignment(r["direction"], macro)
             gx = r["gex"]
             gex_txt = f"{gx['label']} | Flip:{gx['gamma_flip']} | PW:{gx['put_wall']} | CW:{gx['call_wall']}" if gx["available"] else "غير متاح"
-            warn_txt = "⚠️ أرباح خلال 24 ساعة (ممنوع)" if r["earn_24h"] else ("⚠️ فلتر السوق/المخاطرة يمنع" if not r["eligible"] else "✅ جاهزة للتنفيذ")
+            warn_txt = f"⚠️ {r['block_reason']}" if (not r["eligible"] and r.get("block_reason")) else ("⚠️ غير مؤهلة" if not r["eligible"] else "✅ جاهزة للتنفيذ")
 
             st.markdown(
                 f"""
@@ -1385,16 +1353,7 @@ with tab1:
                 unsafe_allow_html=True,
             )
 
-    st.subheader("📈 رسم هيكل SMC ومناطق OB/FVG على الفريمات الثلاثة")
-    chart_sym = st.selectbox("اختر سهماً للرسم:", options=tickers, index=0)
-    matched_setup = next((x for x in scan_results if x["symbol"] == chart_sym), None)
-    c_ch1, c_ch2, c_ch3 = st.columns(3)
-    with c_ch1:
-        render_smc_chart(chart_sym, "1d", f"{chart_sym} — السياق اليومي (1D)", matched_setup)
-    with c_ch2:
-        render_smc_chart(chart_sym, "4h", f"{chart_sym} — منطقة الدخول (4H)", matched_setup)
-    with c_ch3:
-        render_smc_chart(chart_sym, confirm_tf, f"{chart_sym} — تأكيد الدخول ({confirm_tf})", matched_setup)
+
 
 with tab2:
     if trades_df.empty:
