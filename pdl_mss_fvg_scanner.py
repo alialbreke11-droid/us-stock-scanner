@@ -114,18 +114,25 @@ def _get_telegram_config() -> tuple[str, str]:
         return "", ""
 
 
-def send_telegram_message(text: str) -> bool:
+def send_telegram_detail(text: str) -> tuple[bool, str]:
     tok, cid = _get_telegram_config()
     if not tok or not cid:
-        return False
+        return False, "مفاتيح TELEGRAM_BOT_TOKEN أو TELEGRAM_CHAT_ID غير موجودة في Secrets."
     url = f"https://api.telegram.org/bot{tok}/sendMessage"
     payload = json.dumps({"chat_id": cid, "text": text, "parse_mode": "HTML"}).encode("utf-8")
     try:
         req = urllib.request.Request(url, data=payload, method="POST", headers={"Content-Type": "application/json", "User-Agent": "CARLOS-SWING"})
         with urllib.request.urlopen(req, timeout=8) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
+            if resp.status == 200:
+                return True, "تم إرسال الإشعار التجريبي بنجاح (HTTP 200)!"
+            return False, f"HTTP {resp.status}"
+    except Exception as e:
+        return False, str(e)
+
+
+def send_telegram_message(text: str) -> bool:
+    ok, _ = send_telegram_detail(text)
+    return ok
 
 
 def _gh_read_csv(filename: str) -> tuple[pd.DataFrame | None, str | None]:
@@ -1221,7 +1228,13 @@ with st.sidebar:
     risk_pct = st.slider("نسبة المخاطرة للصفقة (%)", 0.5, 1.0, 1.0, step=0.25)
     has_macro_event = st.checkbox("يوجد FOMC أو CPI خلال 24 ساعة (منع الدخول)", value=False)
     auto_log = st.checkbox("تسجيل الصفقات المؤهلة تلقائياً", value=True)
-    tg_alerts = st.checkbox("إشعارات تيليجرام للفرص المؤهلة", value=False)
+    tg_alerts = st.checkbox("إشعارات تيليجرام للفرص المؤهلة", value=True)
+    if st.button("📩 اختبار إشعار تيليجرام", use_container_width=True):
+        ok, detail = send_telegram_detail("💰 <b>CARLOS SWING — اختبار ناجح!</b>\nتم ربط شاشة السوينغ ببوت التلغرام بنجاح.")
+        if ok:
+            st.success(detail)
+        else:
+            st.error(detail)
 
     _tok, _ = _get_gh_config()
     _ak, _ = _get_alpaca_config()
