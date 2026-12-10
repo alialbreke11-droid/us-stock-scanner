@@ -782,7 +782,7 @@ def analyze_carlos_swing(
             if not (in_pd and near_zone):
                 mid_ob = round((unbroken_ob["low"] + unbroken_ob["high"]) / 2.0, 2)
                 dist_ob = abs(cur_price - mid_ob) / max(cur_price, 1e-9) * 100.0
-                if idx_allowed and dist_ob <= 8.0:
+                if idx_mult > 0 and dist_ob <= 8.0:
                     radar.append({
                         "السهم": symbol,
                         "الاتجاه": direction,
@@ -838,7 +838,7 @@ def analyze_carlos_swing(
 
             sl_pct = (risk_dist / max(entry, 1e-9)) * 100.0
             if risk_dist <= 0 or sl_pct > max_sl_pct:
-                if idx_allowed and risk_dist > 0:
+                if idx_mult > 0 and risk_dist > 0:
                     radar.append({
                         "السهم": symbol,
                         "الاتجاه": direction,
@@ -939,9 +939,10 @@ def analyze_carlos_swing(
                 "block_reason": (
                     f"أرباح قريبة ({earn_date})" if earn_24h else (
                     "حظر FOMC/CPI مفعّل" if has_macro_event_24h else (
+                    "إيقاف VIX اليومي (تقلّب حاد)" if macro["vix_halt"] else (
                     "اتجاه SPY/QQQ يمنع" if not idx_allowed else (
                     "التقييم أقل من 6/10" if score_10 < 6 else (
-                    "الستوب أكبر من المخاطرة" if shares <= 0 else ""))))
+                    "الستوب أكبر من المخاطرة" if shares <= 0 else "")))))
                 ),
                 "eligible": (score_10 >= 6 and total_mult > 0 and shares > 0),
                 "pts_detail": f"أسبوعي/يومي:{pts_htf} | SPY/QQQ:{pts_idx} | VIX:{pts_vix} | Sweep:{pts_swp} | OB+FVG:{pts_ovl} | GEX:{pts_gex} | تأكيد:{pts_en}",
