@@ -17,6 +17,8 @@ TRADE_COLUMNS = [
     "symbol",
     "direction",
     "timeframe",
+    "market_type",
+    "market_align",
     "open_time",
     "close_time",
     "overlap_zone",
@@ -455,6 +457,26 @@ def detect_unicorn(df: pd.DataFrame, htf_df: pd.DataFrame, direction: str) -> di
     return None
 
 
+def classify_market_type(symbol: str) -> str:
+    s = symbol.upper().strip()
+    if s.endswith("-USD") and "=" not in s:
+        return "عملات"
+    if "=" in s or s.endswith("!"):
+        return "فيوتشر"
+    return "أسهم"
+
+
+def classify_market_alignment(direction: str, regime: dict | None) -> str:
+    if not regime:
+        return "محايد 🟡"
+    pct = int(regime.get("buy_pct", 50))
+    if 46 <= pct <= 54:
+        return "محايد 🟡"
+    if (direction == "شراء" and pct >= 55) or (direction == "بيع" and pct <= 45):
+        return "مع الاتجاه 🟢"
+    return "عكس الاتجاه 🔴"
+
+
 def load_trades() -> pd.DataFrame:
     if not os.path.exists(TRADES_FILE):
         return pd.DataFrame(columns=TRADE_COLUMNS)
@@ -462,11 +484,16 @@ def load_trades() -> pd.DataFrame:
     for col in TRADE_COLUMNS:
         if col not in df.columns:
             df[col] = ""
-    for col in ("symbol", "direction", "timeframe", "open_time", "close_time", "overlap_zone", "htf_confluence", "status", "notes"):
+    for col in ("symbol", "direction", "timeframe", "market_type", "market_align", "open_time", "close_time", "overlap_zone", "htf_confluence", "status", "notes"):
         df[col] = df[col].fillna("").astype(str)
     for col in ("entry", "stop_loss", "target_1", "target_2", "rr_ratio", "exit_price", "pnl_pct"):
         df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
     df["score"] = pd.to_numeric(df["score"], errors="coerce").fillna(0).astype(int)
+    df["market_type"] = df.apply(
+        lambda r: r["market_type"] if str(r["market_type"]).strip() else classify_market_type(str(r["symbol"])),
+        axis=1,
+    )
+    df["market_align"] = df["market_align"].replace("", "غير مصنف")
     return df[TRADE_COLUMNS]
 
 
@@ -517,14 +544,17 @@ def main() -> None:
                 active_same = trades_df[
                     (trades_df["symbol"] == item["symbol"])
                     & (trades_df["direction"] == item["direction"])
-                    & (trades_df["status"] == "نشطة")
+                    & (trades_df["status"].isin(["نشطة", "بانتظار الدخول ⏳"]))
                 ]
                 if active_same.empty:
+                    init_st = "نشطة" if "داخل منطقة التداخل" in item["entry_state"] else "بانتظار الدخول ⏳"
                     new_row = {
                         "id": int(time.time() * 1000),
                         "symbol": item["symbol"],
                         "direction": item["direction"],
                         "timeframe": item["timeframe"],
+                        "market_type": classify_market_type(item["symbol"]),
+                        "market_align": classify_market_alignment(item["direction"], regime),
                         "open_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
                         "close_time": "",
                         "overlap_zone": oz,
@@ -536,7 +566,7 @@ def main() -> None:
                         "target_2": float(item["target_2"]),
                         "rr_ratio": float(item["rr_ratio"]),
                         "exit_price": np.nan,
-                        "status": "نشطة",
+                        "status": init_st,
                         "pnl_pct": 0.0,
                         "notes": "",
                     }
@@ -544,7 +574,7 @@ def main() -> None:
                     trades_changed = True
 
     # Update active trades & alert on TP/SL
-    for idx in trades_df[trades_df["status"] == "نشطة"].index.tolist():
+    for idx in trades_df[trades_df["status"].isin(["نشطة", "بانتظار الدخول ⏳"])].index.tolist():
         sym = str(trades_df.loc[idx, "symbol"])
         direction = str(trades_df.loc[idx, "direction"])
         entry = float(trades_df.loc[idx, "entry"])
@@ -560,28 +590,58 @@ def main() -> None:
             bars = bars[bars.index >= odt]
         except Exception:
             pass
+        curr_status = str(trades_df.loc[idx, "status"])
         for _, row in bars.iterrows():
             hi, lo = float(row["High"]), float(row["Low"])
-            hit = None
-            if direction == "بيع":
-                if hi >= sl:
-                    hit = ("وقف خسارة ❌", sl, ((entry - sl) / entry) * 100.0)
-                elif lo <= t1:
-                    hit = ("هدف 1 ✅", t1, ((entry - t1) / entry) * 100.0)
-            else:
-                if lo <= sl:
-                    hit = ("وقف خسارة ❌", sl, ((sl - entry) / entry) * 100.0)
-                elif hi >= t1:
-                    hit = ("هدف 1 ✅", t1, ((t1 - entry) / entry) * 100.0)
-            if hit:
-                st_lbl, ex_p, pnl = hit
-                trades_df.loc[idx, "status"] = st_lbl
-                trades_df.loc[idx, "exit_price"] = ex_p
-                trades_df.loc[idx, "pnl_pct"] = round(pnl, 2)
-                trades_df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                trades_changed = True
-                send_telegram(f"🔔 <b>تحديث صفقة {sym} ({direction})</b>\nالحالة: <b>{st_lbl}</b> | العائد: <b>{pnl:+.2f}%</b>")
-                break
+            if curr_status == "بانتظار الدخول ⏳":
+                if direction == "بيع":
+                    if lo <= t1:
+                        trades_df.loc[idx, "status"] = "ملغاة (فاتت) ⚪"
+                        trades_df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                        trades_df.loc[idx, "pnl_pct"] = 0.0
+                        trades_changed = True
+                        break
+                    if hi >= entry:
+                        curr_status = "نشطة"
+                        trades_df.loc[idx, "status"] = "نشطة"
+                        trades_changed = True
+                else:
+                    if hi >= t1:
+                        trades_df.loc[idx, "status"] = "ملغاة (فاتت) ⚪"
+                        trades_df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                        trades_df.loc[idx, "pnl_pct"] = 0.0
+                        trades_changed = True
+                        break
+                    if lo <= entry:
+                        curr_status = "نشطة"
+                        trades_df.loc[idx, "status"] = "نشطة"
+                        trades_changed = True
+            if curr_status == "نشطة":
+                hit = None
+                if direction == "بيع":
+                    if hi >= sl:
+                        hit = ("وقف خسارة ❌", sl, ((entry - sl) / entry) * 100.0)
+                    elif lo <= t1:
+                        hit = ("هدف 1 ✅", t1, ((entry - t1) / entry) * 100.0)
+                else:
+                    if lo <= sl:
+                        hit = ("وقف خسارة ❌", sl, ((sl - entry) / entry) * 100.0)
+                    elif hi >= t1:
+                        hit = ("هدف 1 ✅", t1, ((t1 - entry) / entry) * 100.0)
+                if hit:
+                    st_lbl, ex_p, pnl = hit
+                    trades_df.loc[idx, "status"] = st_lbl
+                    trades_df.loc[idx, "exit_price"] = ex_p
+                    trades_df.loc[idx, "pnl_pct"] = round(pnl, 2)
+                    trades_df.loc[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    trades_changed = True
+                    fmt = ".4f" if ex_p < 10 else ".2f"
+                    send_telegram(
+                        f"🫆 <b>CARLOS TERMINAL</b>\n"
+                        f"🔔 تحديث صفقة <b>{sym}</b> ({direction})\n"
+                        f"الحالة: <b>{st_lbl}</b> عند <code>{ex_p:{fmt}}</code> | العائد: <b>{pnl:+.2f}%</b>"
+                    )
+                    break
 
     if trades_changed:
         trades_df.to_csv(TRADES_FILE, index=False)
