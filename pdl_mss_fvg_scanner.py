@@ -728,7 +728,8 @@ def analyze_carlos_swing(
     reduce_after_streak: bool,
     sl_atr_mult: float,
     has_macro_event_24h: bool,
-) -> list[dict]:
+    max_sl_pct: float = 2.5,
+) -> tuple[list[dict], list[dict]]:
     try:
         df_wk = fetch_ohlcv(symbol, "1wk", period="3y")
         df_1d = fetch_ohlcv(symbol, "1d", period="3y")
@@ -736,7 +737,7 @@ def analyze_carlos_swing(
         df_en = fetch_ohlcv(symbol, confirm_tf, period="20d")
 
         if len(df_1d) < 30 or len(df_4h) < 30 or len(df_en) < 25:
-            return []
+            return [], []
 
         smc_wk = detect_structure_and_zones(df_wk, lr=3) if len(df_wk) >= 15 else {"trend": "محايد"}
         smc_1d = detect_structure_and_zones(df_1d.tail(160), lr=5)
@@ -749,7 +750,7 @@ def analyze_carlos_swing(
         earn_24h, earn_date = has_earnings_within_24h(symbol)
         event_blocked = earn_24h or has_macro_event_24h
 
-        results = []
+        results, radar = [], []
         for direction in ("شراء", "بيع"):
             # 1. السياق اليومي
             if direction == "شراء" and smc_1d["trend"] != "صاعد":
@@ -761,32 +762,37 @@ def analyze_carlos_swing(
             idx_allowed = macro["allow_buy"] if direction == "شراء" else macro["allow_sell"]
             idx_mult = macro["buy_idx_mult"] if direction == "شراء" else macro["sell_idx_mult"]
 
-            # 3. منطقة Discount / Premium على 4h
-            pd_4h = smc_4h["prem_disc"]
-            if pd_4h is None:
-                continue
-            if direction == "شراء" and cur_price > pd_4h["mid"] * 1.01:
-                continue
-            if direction == "بيع" and cur_price < pd_4h["mid"] * 0.99:
-                continue
-
-            # 4. اختيار أحدث OB صالح (لم يُكسر بإغلاق 4h خلفه — قاعدة الإلغاء!)
+            # 3. منطقة Discount / Premium على 4h + رادار OB غير المكسور
             obs = smc_4h["bull_obs"] if direction == "شراء" else smc_4h["bear_obs"]
             fvgs = smc_4h["bull_fvgs"] if direction == "شراء" else smc_4h["bear_fvgs"]
-            valid_ob = None
+            unbroken_ob = None
             for ob in reversed(obs):
                 post = df_4h.iloc[ob["ev_idx"] + 1 :]
-                if direction == "شراء":
-                    broken = not post.empty and (post["Close"] < ob["low"]).any()
-                    near_zone = ob["low"] <= cur_price <= ob["high"] * 1.03
-                else:
-                    broken = not post.empty and (post["Close"] > ob["high"]).any()
-                    near_zone = ob["low"] * 0.97 <= cur_price <= ob["high"]
-                if not broken and near_zone:
-                    valid_ob = ob
+                broken = (not post.empty and (post["Close"] < ob["low"]).any()) if direction == "شراء" else (not post.empty and (post["Close"] > ob["high"]).any())
+                if not broken:
+                    unbroken_ob = ob
                     break
-            if valid_ob is None:
+
+            pd_4h = smc_4h["prem_disc"]
+            if pd_4h is None or unbroken_ob is None:
                 continue
+
+            in_pd = (cur_price <= pd_4h["mid"] * 1.01) if direction == "شراء" else (cur_price >= pd_4h["mid"] * 0.99)
+            near_zone = (unbroken_ob["low"] <= cur_price <= unbroken_ob["high"] * 1.03) if direction == "شراء" else (unbroken_ob["low"] * 0.97 <= cur_price <= unbroken_ob["high"])
+            if not (in_pd and near_zone):
+                mid_ob = round((unbroken_ob["low"] + unbroken_ob["high"]) / 2.0, 2)
+                dist_ob = abs(cur_price - mid_ob) / max(cur_price, 1e-9) * 100.0
+                if idx_allowed and dist_ob <= 8.0:
+                    radar.append({
+                        "السهم": symbol,
+                        "الاتجاه": direction,
+                        "السعر": round(cur_price, 2),
+                        "منطقة OB (4h)": f"{unbroken_ob['low']:.2f} - {unbroken_ob['high']:.2f}",
+                        "المسافة للـ OB": f"{dist_ob:.2f}%",
+                        "السبب": "بانتظار التراجع لـ Discount/Premium" if not in_pd else "بانتظار الاقتراب من OB",
+                    })
+                continue
+            valid_ob = unbroken_ob
 
             ob_lo, ob_hi = valid_ob["low"], valid_ob["high"]
             # تداخل OB + FVG
@@ -831,7 +837,16 @@ def analyze_carlos_swing(
                 risk_dist = sl - entry
 
             sl_pct = (risk_dist / max(entry, 1e-9)) * 100.0
-            if risk_dist <= 0 or sl_pct > 2.5:
+            if risk_dist <= 0 or sl_pct > max_sl_pct:
+                if idx_allowed and risk_dist > 0:
+                    radar.append({
+                        "السهم": symbol,
+                        "الاتجاه": direction,
+                        "السعر": round(cur_price, 2),
+                        "منطقة OB (4h)": f"{ob_lo:.2f} - {ob_hi:.2f}",
+                        "المسافة للـ OB": f"{abs(cur_price - entry)/max(cur_price,1e-9)*100:.2f}%",
+                        "السبب": f"الستوب ({sl_pct:.2f}%) > الحد ({max_sl_pct:.1f}%)",
+                    })
                 continue
 
             # 8. الأهداف (TP1 = أقرب قمة/قاع 4h، TP2 = قمة/قاع اليومي أو Call/Put Wall)
@@ -931,9 +946,9 @@ def analyze_carlos_swing(
                 "eligible": (score_10 >= 6 and total_mult > 0 and shares > 0),
                 "pts_detail": f"أسبوعي/يومي:{pts_htf} | SPY/QQQ:{pts_idx} | VIX:{pts_vix} | Sweep:{pts_swp} | OB+FVG:{pts_ovl} | GEX:{pts_gex} | تأكيد:{pts_en}",
             })
-        return results
+        return results, radar
     except Exception:
-        return []
+        return [], []
 
 
 # ==============================================================================
@@ -1224,6 +1239,7 @@ with st.sidebar:
 
     confirm_tf = st.selectbox("فريم تأكيد الدخول (CHoCH/BOS)", options=["15m", "30m", "1h"], index=0)
     sl_atr_mult = st.slider("هامش الستوب خلف OB (× ATR 4h)", 0.10, 0.25, 0.15, step=0.05)
+    max_sl_pct = st.slider("الحد الأقصى للستوب (%)", 2.0, 4.5, 2.5, step=0.5)
     account_size = st.number_input("رأس المال ($)", min_value=500.0, value=10000.0, step=500.0)
     risk_pct = st.slider("نسبة المخاطرة للصفقة (%)", 0.5, 1.0, 1.0, step=0.25)
     has_macro_event = st.checkbox("يوجد FOMC أو CPI خلال 24 ساعة (منع الدخول)", value=False)
@@ -1256,12 +1272,13 @@ if run_scan or "cs_scan_results" not in st.session_state:
                 ex.map(
                     lambda s: analyze_carlos_swing(
                         s, confirm_tf, macro_now, account_size, risk_pct,
-                        risk_state["reduce_after_streak"], sl_atr_mult, has_macro_event,
+                        risk_state["reduce_after_streak"], sl_atr_mult, has_macro_event, max_sl_pct,
                     ),
                     tickers,
                 )
             )
-        scan_list = [item for sub in nested for item in sub]
+        scan_list = [item for sub, _ in nested for item in sub]
+        radar_list = [rad for _, rads in nested for rad in rads]
         scan_list.sort(key=lambda x: (x["eligible"], x["score_10"], x["rr_ratio"]), reverse=True)
 
         if auto_log and not risk_state["halted_reason"]:
@@ -1287,10 +1304,12 @@ if run_scan or "cs_scan_results" not in st.session_state:
                             sent.add(k)
 
         st.session_state["cs_scan_results"] = scan_list
+        st.session_state["cs_radar_results"] = radar_list
         st.session_state["cs_macro"] = macro_now
         st.session_state["cs_last_update"] = datetime.now().strftime("%H:%M:%S")
 
 scan_results = st.session_state.get("cs_scan_results", [])
+radar_results = st.session_state.get("cs_radar_results", [])
 macro = st.session_state.get("cs_macro")
 
 tab1, tab2, tab3, tab4 = st.tabs([
@@ -1367,6 +1386,9 @@ with tab1:
             )
 
 
+    if radar_results:
+        st.subheader("🔭 تحت الرادار (تنتظر التراجع إلى OB أو توسيع حد الستوب)")
+        st.dataframe(pd.DataFrame(radar_results), use_container_width=True, hide_index=True)
 
 with tab2:
     if trades_df.empty:
