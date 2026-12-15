@@ -742,32 +742,17 @@ with tab1:
         st.session_state.pop("co_contracts", None)
         st.rerun()
 
-    # فحص يدوي سريع لأي سهم أو مؤشر (SPX / NDX)
+    # فحص يدوي سريع لأي سهم أو مؤشر
     with st.expander("🔎 فحص عقد يدوي (سهم أو مؤشر SPX / NDX)"):
         mc1, mc2, mc3, mc4 = st.columns([2, 1, 1, 1])
-        m_sym = _display_symbol(mc1.text_input("الرمز (مثل NVDA, SPX, NDX)", value="NVDA"))
+        m_sym = _display_symbol(mc1.text_input("الرمز (مثل NVDA, SPX, NDX, SPY, QQQ)", value="NVDA"))
         m_dir = mc2.selectbox("الاتجاه", ["شراء", "بيع"])
         m_style = mc3.selectbox("الأسلوب", ["CARLOS TERMINAL 🫆", "CARLOS SWING 💰"])
-        quick_pick = None
         if mc4.button("جلب العقد", use_container_width=True):
-            quick_pick = (m_sym, m_dir)
-
-        qc1, qc2, qc3, qc4 = st.columns(4)
-        if qc1.button("🟢 SPX Call", use_container_width=True):
-            quick_pick = ("SPX", "شراء")
-        if qc2.button("🔴 SPX Put", use_container_width=True):
-            quick_pick = ("SPX", "بيع")
-        if qc3.button("🟢 NDX Call", use_container_width=True):
-            quick_pick = ("NDX", "شراء")
-        if qc4.button("🔴 NDX Put", use_container_width=True):
-            quick_pick = ("NDX", "بيع")
-
-        if quick_pick:
-            q_sym, q_dir = quick_pick
-            sp = get_live_stock_price(q_sym) or 100.0
-            sl_est = round(sp * (0.98 if q_dir == "شراء" else 1.02), 2)
+            sp = get_live_stock_price(m_sym) or 100.0
+            sl_est = round(sp * (0.98 if m_dir == "شراء" else 1.02), 2)
             man_res = select_best_option_contract(
-                q_sym, q_dir, m_style, sp, sl_est, "يدوي",
+                m_sym, m_dir, m_style, sp, sl_est, "يدوي",
                 account_size, risk_pct, hard_sl_pct, tp1_pct, tp2_pct, max_spread_pct, min_oi,
             )
             if man_res:
@@ -775,7 +760,7 @@ with tab1:
                 man_res["score_lbl"] = "يدوي"
                 st.session_state["co_manual_pick"] = man_res
             else:
-                st.warning(f"لم يُعثر على عقد لـ {q_sym} يحقق شروط السيولة والسبريد والدلتا.")
+                st.warning(f"لم يُعثر على عقد لـ {m_sym} يحقق شروط السيولة والسبريد والدلتا.")
 
     if "co_manual_pick" in st.session_state:
         contracts_display = [st.session_state["co_manual_pick"]] + contracts_list
