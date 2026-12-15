@@ -350,6 +350,7 @@ def select_best_option_contract(
     tp2_pct: float,
     max_spread_pct: float,
     min_oi: int,
+    max_dte: int = 8,
 ) -> dict | None:
     s = _display_symbol(symbol)
     yf_sym = _yf_option_ticker(s)
@@ -360,10 +361,7 @@ def select_best_option_contract(
         return None
 
     opt_type = "Call" if direction == "شراء" else "Put"
-    is_swing = "SWING" in source_name
-    dte_min, dte_max = (14, 45) if is_swing else (2, 12)
-    target_dte = 28 if is_swing else 5
-    delta_lo, delta_hi = (0.45, 0.70) if is_swing else (0.35, 0.65)
+    ref_price = stock_entry if (stock_entry and stock_entry > 0) else spot
 
     try:
         tk = yf.Ticker(yf_sym)
@@ -374,17 +372,18 @@ def select_best_option_contract(
         exp_cands = []
         for e in exps:
             d_dt = datetime.strptime(e, "%Y-%m-%d")
-            dte = max(0, (d_dt.date() - now_dt.date()).days)
-            if dte_min <= dte <= dte_max:
-                exp_cands.append((abs(dte - target_dte), e, dte))
+            dte = (d_dt.date() - now_dt.date()).days
+            if 1 <= dte <= max_dte:
+                exp_cands.append((dte, e, dte))
         if not exp_cands:
             for e in exps:
                 d_dt = datetime.strptime(e, "%Y-%m-%d")
-                dte = max(1, (d_dt.date() - now_dt.date()).days)
+                dte = (d_dt.date() - now_dt.date()).days
                 if dte >= 1:
-                    exp_cands.append((abs(dte - target_dte), e, dte))
+                    exp_cands.append((dte, e, dte))
         if not exp_cands:
             return None
+        # الأقرب انتهاءً أولاً (يوم/يومين ثم الأسبوعي)
         exp_cands.sort(key=lambda x: x[0])
 
         # حساب Call Wall / Put Wall من أقرب تاريخين
@@ -416,10 +415,9 @@ def select_best_option_contract(
 
         best_strict = None
         best_flex = None
-        target_d = (delta_lo + delta_hi) / 2.0
-        flex_spread_cap = max(max_spread_pct * 1.8, 28.0)
 
-        for _, exp_str, dte in exp_cands[:3]:
+        # نختار من أقرب تاريخ انتهاء متاح (يوم/يومين أو الأسبوعي الأقرب)
+        for _, exp_str, dte in exp_cands[:2]:
             chain = tk.option_chain(exp_str)
             df_c = chain.calls if opt_type == "Call" else chain.puts
             if df_c is None or df_c.empty:
@@ -438,20 +436,31 @@ def select_best_option_contract(
                 mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else round(last_p, 2)
                 if mid <= 0.05 or strike <= 0:
                     continue
+
+                # فلتر اتجاه السترايك:
+                # Call: أقرب سترايك >= سعر الدخول (أو بهامش 0.5% تحته)
+                # Put: أقرب سترايك <= سعر الدخول (أو بهامش 0.5% فوقه)
+                if opt_type == "Call":
+                    in_dir = strike >= ref_price * 0.995
+                else:
+                    in_dir = strike <= ref_price * 1.005
+
+                dist_pct = abs(strike - ref_price) / max(ref_price, 0.01) * 100.0
+                if dist_pct > 6.0:
+                    continue
+
                 spread_pct = ((ask - bid) / mid) * 100.0 if (bid > 0 and ask > 0) else 5.0
                 eff_iv = iv if iv > 0.02 else 0.35
                 delta = _bs_delta(spot, strike, t_years, eff_iv, opt_type)
-                abs_d = abs(delta)
 
                 is_strict = (
-                    (delta_lo <= abs_d <= delta_hi)
+                    in_dir
                     and (spread_pct <= max_spread_pct)
                     and (not has_any_oi or oi >= min_oi or vol >= 5)
                 )
                 is_flex = (
-                    (0.22 <= abs_d <= 0.78)
-                    and (spread_pct <= flex_spread_cap)
-                    and (oi + vol >= 1 or last_p >= 0.15)
+                    (spread_pct <= max(max_spread_pct * 2.0, 35.0))
+                    and (oi + vol >= 1 or last_p >= 0.05)
                 )
                 if not is_strict and not is_flex:
                     continue
@@ -462,7 +471,9 @@ def select_best_option_contract(
                 elif opt_type == "Put" and put_wall and strike < put_wall:
                     wall_warn = f"⚠️ السترايك أدنى من Put Wall ({put_wall})"
 
-                rank_score = (oi + vol * 2) - (spread_pct * 40.0) - (abs(abs_d - target_d) * 600.0)
+                # الأولوية القصوى: أقرب سترايك للسعر + أقرب انتهاء + الاتجاه الصحيح (OTM/ATM)
+                dir_bonus = 5000.0 if in_dir else 0.0
+                rank_score = dir_bonus - (dist_pct * 1000.0) - (dte * 50.0) - (spread_pct * 5.0)
 
                 def _build_cand(flex_flag: bool) -> dict:
                     opt_sl = round(mid * (1.0 - hard_sl_pct / 100.0), 2)
@@ -472,8 +483,8 @@ def select_best_option_contract(
                     max_risk_usd = account_size * (risk_pct / 100.0)
                     contracts = max(1, int(math.floor(max_risk_usd / risk_per_contract)))
                     actual_risk = round(contracts * risk_per_contract, 2)
-                    iv_pct = round(iv * 100.0, 1)
-                    spread_note = "ℹ️ اختيار مرن (سبريد/دلتا أوسع)" if flex_flag else ""
+                    iv_pct = round(iv * 100.0, 1.0)
+                    spread_note = "ℹ️ اختيار مرن (سبريد/سيولة أوسع)" if flex_flag else ""
                     if iv_pct >= 60.0:
                         if opt_type == "Call" and call_wall and call_wall > strike:
                             iv_txt = f"💡 IV مرتفع ({iv_pct}%) — يُفضّل Call Debit Spread ({strike}/{call_wall})"
@@ -516,6 +527,9 @@ def select_best_option_contract(
                     best_strict = _build_cand(False)
                 elif is_flex and (best_flex is None or rank_score > best_flex["rank_score"]):
                     best_flex = _build_cand(True)
+
+            if best_strict is not None:
+                return best_strict
 
         return best_strict if best_strict is not None else best_flex
     except Exception:
@@ -677,6 +691,7 @@ with st.sidebar:
     hard_sl_pct = st.slider("وقف حماية العقد (%)", 20, 50, 35, step=5)
     tp1_pct = st.slider("هدف 1 للعقد (+%)", 25, 80, 45, step=5)
     tp2_pct = st.slider("هدف 2 للعقد (+%)", 60, 150, 90, step=10)
+    max_dte = st.slider("أقصى مدة انتهاء للعقد (أيام)", 1, 30, 8, step=1)
     exclude_counter_trend = st.checkbox("استبعاد الفرص عكس اتجاه السوق 🔴", value=True)
     max_spread_pct = st.slider("أقصى سبريد مسموح (%)", 5.0, 30.0, 15.0, step=1.0)
     min_oi = st.number_input("أدنى Open Interest", min_value=0, value=10, step=10)
@@ -714,7 +729,7 @@ if run_scan or "co_contracts" not in st.session_state:
                         select_best_option_contract,
                         s["symbol"], s["direction"], s["source"], s["stock_entry"], s["stock_sl"],
                         s["market_align"], account_size, risk_pct, hard_sl_pct, tp1_pct, tp2_pct,
-                        max_spread_pct, min_oi,
+                        max_spread_pct, min_oi, max_dte,
                     )
                     for s in up_sigs
                 ]
@@ -781,7 +796,7 @@ with tab1:
             sl_est = round(sp * (0.98 if m_dir == "شراء" else 1.02), 2)
             man_res = select_best_option_contract(
                 m_sym, m_dir, m_style, sp, sl_est, "يدوي",
-                account_size, risk_pct, hard_sl_pct, tp1_pct, tp2_pct, max_spread_pct, min_oi,
+                account_size, risk_pct, hard_sl_pct, tp1_pct, tp2_pct, max_spread_pct, min_oi, max_dte,
             )
             if man_res:
                 man_res["is_ready"] = True
