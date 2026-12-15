@@ -361,9 +361,9 @@ def select_best_option_contract(
 
     opt_type = "Call" if direction == "شراء" else "Put"
     is_swing = "SWING" in source_name
-    dte_min, dte_max = (18, 45) if is_swing else (2, 10)
+    dte_min, dte_max = (14, 45) if is_swing else (2, 12)
     target_dte = 28 if is_swing else 5
-    delta_lo, delta_hi = (0.48, 0.68) if is_swing else (0.40, 0.60)
+    delta_lo, delta_hi = (0.45, 0.70) if is_swing else (0.35, 0.65)
 
     try:
         tk = yf.Ticker(yf_sym)
@@ -414,7 +414,11 @@ def select_best_option_contract(
         if put_gex:
             put_wall = max(put_gex, key=put_gex.get)
 
-        best = None
+        best_strict = None
+        best_flex = None
+        target_d = (delta_lo + delta_hi) / 2.0
+        flex_spread_cap = max(max_spread_pct * 1.8, 28.0)
+
         for _, exp_str, dte in exp_cands[:3]:
             chain = tk.option_chain(exp_str)
             df_c = chain.calls if opt_type == "Call" else chain.puts
@@ -432,30 +436,35 @@ def select_best_option_contract(
                 strike = float(row.get("strike") or 0)
 
                 mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else round(last_p, 2)
-                if mid <= 0.10 or strike <= 0:
+                if mid <= 0.05 or strike <= 0:
                     continue
-                spread_pct = ((ask - bid) / mid) * 100.0 if (bid > 0 and ask > 0) else 4.0
-                if spread_pct > max_spread_pct:
-                    continue
-                if has_any_oi and oi < min_oi:
-                    continue
-
+                spread_pct = ((ask - bid) / mid) * 100.0 if (bid > 0 and ask > 0) else 5.0
                 eff_iv = iv if iv > 0.02 else 0.35
                 delta = _bs_delta(spot, strike, t_years, eff_iv, opt_type)
                 abs_d = abs(delta)
-                if not (delta_lo <= abs_d <= delta_hi):
+
+                is_strict = (
+                    (delta_lo <= abs_d <= delta_hi)
+                    and (spread_pct <= max_spread_pct)
+                    and (not has_any_oi or oi >= min_oi or vol >= 5)
+                )
+                is_flex = (
+                    (0.22 <= abs_d <= 0.78)
+                    and (spread_pct <= flex_spread_cap)
+                    and (oi + vol >= 1 or last_p >= 0.15)
+                )
+                if not is_strict and not is_flex:
                     continue
 
-                # احترام Call Wall / Put Wall
                 wall_warn = ""
                 if opt_type == "Call" and call_wall and strike > call_wall:
                     wall_warn = f"⚠️ السترايك أعلى من Call Wall ({call_wall})"
                 elif opt_type == "Put" and put_wall and strike < put_wall:
                     wall_warn = f"⚠️ السترايك أدنى من Put Wall ({put_wall})"
 
-                target_d = (delta_lo + delta_hi) / 2.0
-                rank_score = oi - (spread_pct * 50.0) - (abs(abs_d - target_d) * 500.0)
-                if best is None or rank_score > best["rank_score"]:
+                rank_score = (oi + vol * 2) - (spread_pct * 40.0) - (abs(abs_d - target_d) * 600.0)
+
+                def _build_cand(flex_flag: bool) -> dict:
                     opt_sl = round(mid * (1.0 - hard_sl_pct / 100.0), 2)
                     opt_tp1 = round(mid * (1.0 + tp1_pct / 100.0), 2)
                     opt_tp2 = round(mid * (1.0 + tp2_pct / 100.0), 2)
@@ -464,16 +473,16 @@ def select_best_option_contract(
                     contracts = max(1, int(math.floor(max_risk_usd / risk_per_contract)))
                     actual_risk = round(contracts * risk_per_contract, 2)
                     iv_pct = round(iv * 100.0, 1)
-                    spread_note = ""
+                    spread_note = "ℹ️ اختيار مرن (سبريد/دلتا أوسع)" if flex_flag else ""
                     if iv_pct >= 60.0:
                         if opt_type == "Call" and call_wall and call_wall > strike:
-                            spread_note = f"💡 IV مرتفع ({iv_pct}%) — يُفضّل Call Debit Spread ({strike}/{call_wall})"
+                            iv_txt = f"💡 IV مرتفع ({iv_pct}%) — يُفضّل Call Debit Spread ({strike}/{call_wall})"
                         elif opt_type == "Put" and put_wall and put_wall < strike:
-                            spread_note = f"💡 IV مرتفع ({iv_pct}%) — يُفضّل Put Debit Spread ({strike}/{put_wall})"
+                            iv_txt = f"💡 IV مرتفع ({iv_pct}%) — يُفضّل Put Debit Spread ({strike}/{put_wall})"
                         else:
-                            spread_note = f"⚠️ IV مرتفع ({iv_pct}%) — انتبه لتآكل القيمة"
-
-                    best = {
+                            iv_txt = f"⚠️ IV مرتفع ({iv_pct}%) — انتبه لتآكل القيمة"
+                        spread_note = f"{spread_note} | {iv_txt}".strip(" |")
+                    return {
                         "rank_score": rank_score,
                         "source": source_name,
                         "symbol": s,
@@ -502,7 +511,13 @@ def select_best_option_contract(
                         "wall_warn": wall_warn,
                         "spread_note": spread_note,
                     }
-        return best
+
+                if is_strict and (best_strict is None or rank_score > best_strict["rank_score"]):
+                    best_strict = _build_cand(False)
+                elif is_flex and (best_flex is None or rank_score > best_flex["rank_score"]):
+                    best_flex = _build_cand(True)
+
+        return best_strict if best_strict is not None else best_flex
     except Exception:
         return None
 
@@ -662,8 +677,9 @@ with st.sidebar:
     hard_sl_pct = st.slider("وقف حماية العقد (%)", 20, 50, 35, step=5)
     tp1_pct = st.slider("هدف 1 للعقد (+%)", 25, 80, 45, step=5)
     tp2_pct = st.slider("هدف 2 للعقد (+%)", 60, 150, 90, step=10)
-    max_spread_pct = st.slider("أقصى سبريد مسموح (%)", 3.0, 15.0, 8.0, step=1.0)
-    min_oi = st.number_input("أدنى Open Interest", min_value=0, value=20, step=20)
+    exclude_counter_trend = st.checkbox("استبعاد الفرص عكس اتجاه السوق 🔴", value=True)
+    max_spread_pct = st.slider("أقصى سبريد مسموح (%)", 5.0, 30.0, 15.0, step=1.0)
+    min_oi = st.number_input("أدنى Open Interest", min_value=0, value=10, step=10)
     auto_log = st.checkbox("تسجيل العقود المقترحة تلقائياً", value=True)
     tg_alerts = st.checkbox("تنبيهات تيليجرام للفرص الجاهزة", value=True)
     if st.button("📩 اختبار إشعار تيليجرام", use_container_width=True):
@@ -681,8 +697,16 @@ trades_df = update_option_trades()
 
 if run_scan or "co_contracts" not in st.session_state:
     with st.spinner("⚡ جاري قراءة فرص الشاشتين واختيار أفضل عقود الأوبشن بالسيولة والدلتا..."):
-        up_sigs = load_upstream_signals(min_term_sc, min_sw_sc)
+        raw_sigs = load_upstream_signals(min_term_sc, min_sw_sc)
+        skipped_counter = 0
+        up_sigs = []
+        for s in raw_sigs:
+            if exclude_counter_trend and "عكس الاتجاه" in str(s.get("market_align", "")):
+                skipped_counter += 1
+                continue
+            up_sigs.append(s)
         contracts_out = []
+        no_chain_syms = []
         if up_sigs:
             with ThreadPoolExecutor(max_workers=6) as ex:
                 futs = [
@@ -700,6 +724,8 @@ if run_scan or "co_contracts" not in st.session_state:
                         res["is_ready"] = sig["is_ready"]
                         res["score_lbl"] = sig["score_lbl"]
                         contracts_out.append(res)
+                    else:
+                        no_chain_syms.append(sig["symbol"])
 
         if auto_log:
             for c in contracts_out:
@@ -723,7 +749,9 @@ if run_scan or "co_contracts" not in st.session_state:
                         if send_telegram_message(msg):
                             sent.add(k)
 
-        st.session_state["co_up_count"] = len(up_sigs)
+        st.session_state["co_up_count"] = len(raw_sigs)
+        st.session_state["co_skipped_counter"] = skipped_counter
+        st.session_state["co_no_chain"] = no_chain_syms
         st.session_state["co_up_syms"] = [f"{s['symbol']} ({s['direction']})" for s in up_sigs]
         st.session_state["co_contracts"] = contracts_out
         st.session_state["co_last_update"] = datetime.now().strftime("%H:%M:%S")
@@ -769,7 +797,16 @@ with tab1:
 
     up_cnt = st.session_state.get("co_up_count", 0)
     up_syms = st.session_state.get("co_up_syms", [])
-    st.caption(f"📡 الفرص المسحوبة من الشاشتين: **{up_cnt}**" + (f" ({', '.join(up_syms[:10])})" if up_syms else ""))
+    sk_cnt = st.session_state.get("co_skipped_counter", 0)
+    nc_syms = st.session_state.get("co_no_chain", [])
+    diag_parts = [f"📡 الفرص المسحوبة من الشاشتين: **{up_cnt}**"]
+    if sk_cnt:
+        diag_parts.append(f"مستبعدة عكس الاتجاه 🔴: **{sk_cnt}**")
+    if up_syms:
+        diag_parts.append(f"المؤهلة: {', '.join(up_syms[:10])}")
+    if nc_syms:
+        diag_parts.append(f"بدون سلسلة أوبشن: {', '.join(nc_syms[:6])}")
+    st.caption(" | ".join(diag_parts))
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("العقود المقترحة", len(contracts_display))
     c2.metric("Call / Put", f"{sum(1 for c in contracts_display if c['opt_type']=='Call')} 🟢 / {sum(1 for c in contracts_display if c['opt_type']=='Put')} 🔴")
