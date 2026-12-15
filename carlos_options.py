@@ -348,8 +348,6 @@ def select_best_option_contract(
     hard_sl_pct: float,
     tp1_pct: float,
     tp2_pct: float,
-    max_spread_pct: float,
-    min_oi: int,
     max_dte: int = 8,
 ) -> dict | None:
     s = _display_symbol(symbol)
@@ -386,152 +384,70 @@ def select_best_option_contract(
         # الأقرب انتهاءً أولاً (يوم/يومين ثم الأسبوعي)
         exp_cands.sort(key=lambda x: x[0])
 
-        # حساب Call Wall / Put Wall من أقرب تاريخين
-        call_wall, put_wall = None, None
-        call_gex, put_gex = {}, {}
-        for _, e_w, d_w in exp_cands[:2]:
-            try:
-                ch_w = tk.option_chain(e_w)
-                t_y = max(d_w / 365.0, 1.0 / 365.0)
-                for is_c, df_o in ((True, ch_w.calls), (False, ch_w.puts)):
-                    if df_o is None or df_o.empty:
-                        continue
-                    for _, rw in df_o.iterrows():
-                        k = float(rw.get("strike") or 0)
-                        oi = float(rw.get("openInterest") or 0)
-                        iv = float(rw.get("impliedVolatility") or 0)
-                        if oi > 0 and iv > 0.01 and spot * 0.85 <= k <= spot * 1.15:
-                            gd = _bs_gamma(spot, k, t_y, iv) * oi * 100.0 * (spot ** 2) * 0.01
-                            if is_c:
-                                call_gex[k] = call_gex.get(k, 0.0) + gd
-                            else:
-                                put_gex[k] = put_gex.get(k, 0.0) + gd
-            except Exception:
-                continue
-        if call_gex:
-            call_wall = max(call_gex, key=call_gex.get)
-        if put_gex:
-            put_wall = max(put_gex, key=put_gex.get)
-
-        best_strict = None
-        best_flex = None
-
-        # نختار من أقرب تاريخ انتهاء متاح (يوم/يومين أو الأسبوعي الأقرب)
         for _, exp_str, dte in exp_cands[:2]:
             chain = tk.option_chain(exp_str)
             df_c = chain.calls if opt_type == "Call" else chain.puts
             if df_c is None or df_c.empty:
                 continue
-            t_years = max(dte / 365.0, 1.0 / 365.0)
-            has_any_oi = bool((pd.to_numeric(df_c.get("openInterest", 0), errors="coerce").fillna(0) >= min_oi).any())
-            for _, row in df_c.iterrows():
-                bid = float(row.get("bid") or 0)
-                ask = float(row.get("ask") or 0)
-                last_p = float(row.get("lastPrice") or 0)
-                oi = int(row.get("openInterest") or 0)
-                vol = int(row.get("volume") or 0)
-                iv = float(row.get("impliedVolatility") or 0)
-                strike = float(row.get("strike") or 0)
 
-                mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else round(last_p, 2)
-                if mid <= 0.05 or strike <= 0:
-                    continue
+            df_c = df_c.copy()
+            df_c["strike"] = pd.to_numeric(df_c["strike"], errors="coerce")
+            df_c = df_c.dropna(subset=["strike"])
+            df_c = df_c[df_c["strike"] > 0]
+            if df_c.empty:
+                continue
 
-                # فلتر اتجاه السترايك:
-                # Call: أقرب سترايك >= سعر الدخول (أو بهامش 0.5% تحته)
-                # Put: أقرب سترايك <= سعر الدخول (أو بهامش 0.5% فوقه)
-                if opt_type == "Call":
-                    in_dir = strike >= ref_price * 0.995
-                else:
-                    in_dir = strike <= ref_price * 1.005
+            if opt_type == "Put":
+                sub = df_c[df_c["strike"] <= ref_price]
+                if sub.empty:
+                    sub = df_c
+                sub = sub.assign(_dist=(ref_price - sub["strike"]).abs()).sort_values(by=["_dist", "strike"], ascending=[True, False])
+            else:
+                sub = df_c[df_c["strike"] >= ref_price]
+                if sub.empty:
+                    sub = df_c
+                sub = sub.assign(_dist=(sub["strike"] - ref_price).abs()).sort_values(by=["_dist", "strike"], ascending=[True, True])
 
-                dist_pct = abs(strike - ref_price) / max(ref_price, 0.01) * 100.0
-                if dist_pct > 6.0:
-                    continue
+            row = sub.iloc[0]
+            strike = float(row["strike"])
+            bid = float(row.get("bid") or 0)
+            ask = float(row.get("ask") or 0)
+            last_p = float(row.get("lastPrice") or 0)
+            mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else round(last_p, 2)
+            if mid <= 0:
+                mid = 0.05
 
-                spread_pct = ((ask - bid) / mid) * 100.0 if (bid > 0 and ask > 0) else 5.0
-                eff_iv = iv if iv > 0.02 else 0.35
-                delta = _bs_delta(spot, strike, t_years, eff_iv, opt_type)
+            opt_sl = round(mid * (1.0 - hard_sl_pct / 100.0), 2)
+            opt_tp1 = round(mid * (1.0 + tp1_pct / 100.0), 2)
+            opt_tp2 = round(mid * (1.0 + tp2_pct / 100.0), 2)
+            risk_per_contract = max((mid - opt_sl) * 100.0, 1.0)
+            max_risk_usd = account_size * (risk_pct / 100.0)
+            contracts = max(1, int(math.floor(max_risk_usd / risk_per_contract)))
+            actual_risk = round(contracts * risk_per_contract, 2)
 
-                is_strict = (
-                    in_dir
-                    and (spread_pct <= max_spread_pct)
-                    and (not has_any_oi or oi >= min_oi or vol >= 5)
-                )
-                is_flex = (
-                    (spread_pct <= max(max_spread_pct * 2.0, 35.0))
-                    and (oi + vol >= 1 or last_p >= 0.05)
-                )
-                if not is_strict and not is_flex:
-                    continue
-
-                wall_warn = ""
-                if opt_type == "Call" and call_wall and strike > call_wall:
-                    wall_warn = f"⚠️ السترايك أعلى من Call Wall ({call_wall})"
-                elif opt_type == "Put" and put_wall and strike < put_wall:
-                    wall_warn = f"⚠️ السترايك أدنى من Put Wall ({put_wall})"
-
-                # الأولوية القصوى: أقرب سترايك للسعر + أقرب انتهاء + الاتجاه الصحيح (OTM/ATM)
-                dir_bonus = 5000.0 if in_dir else 0.0
-                rank_score = dir_bonus - (dist_pct * 1000.0) - (dte * 50.0) - (spread_pct * 5.0)
-
-                def _build_cand(flex_flag: bool) -> dict:
-                    opt_sl = round(mid * (1.0 - hard_sl_pct / 100.0), 2)
-                    opt_tp1 = round(mid * (1.0 + tp1_pct / 100.0), 2)
-                    opt_tp2 = round(mid * (1.0 + tp2_pct / 100.0), 2)
-                    risk_per_contract = max((mid - opt_sl) * 100.0, 1.0)
-                    max_risk_usd = account_size * (risk_pct / 100.0)
-                    contracts = max(1, int(math.floor(max_risk_usd / risk_per_contract)))
-                    actual_risk = round(contracts * risk_per_contract, 2)
-                    iv_pct = round(iv * 100.0, 1.0)
-                    spread_note = "ℹ️ اختيار مرن (سبريد/سيولة أوسع)" if flex_flag else ""
-                    if iv_pct >= 60.0:
-                        if opt_type == "Call" and call_wall and call_wall > strike:
-                            iv_txt = f"💡 IV مرتفع ({iv_pct}%) — يُفضّل Call Debit Spread ({strike}/{call_wall})"
-                        elif opt_type == "Put" and put_wall and put_wall < strike:
-                            iv_txt = f"💡 IV مرتفع ({iv_pct}%) — يُفضّل Put Debit Spread ({strike}/{put_wall})"
-                        else:
-                            iv_txt = f"⚠️ IV مرتفع ({iv_pct}%) — انتبه لتآكل القيمة"
-                        spread_note = f"{spread_note} | {iv_txt}".strip(" |")
-                    return {
-                        "rank_score": rank_score,
-                        "source": source_name,
-                        "symbol": s,
-                        "spot": spot,
-                        "opt_type": opt_type,
-                        "contract_symbol": str(row.get("contractSymbol", "")),
-                        "expiry": exp_str,
-                        "dte": dte,
-                        "strike": strike,
-                        "delta": delta,
-                        "iv_pct": iv_pct,
-                        "oi": oi,
-                        "volume": vol,
-                        "spread_pct": round(spread_pct, 1),
-                        "market_align": market_align,
-                        "stock_entry": stock_entry,
-                        "stock_sl": stock_sl,
-                        "opt_entry": mid,
-                        "opt_sl": opt_sl,
-                        "opt_tp1": opt_tp1,
-                        "opt_tp2": opt_tp2,
-                        "contracts": contracts,
-                        "risk_usd": actual_risk,
-                        "call_wall": call_wall,
-                        "put_wall": put_wall,
-                        "wall_warn": wall_warn,
-                        "spread_note": spread_note,
-                    }
-
-                if is_strict and (best_strict is None or rank_score > best_strict["rank_score"]):
-                    best_strict = _build_cand(False)
-                elif is_flex and (best_flex is None or rank_score > best_flex["rank_score"]):
-                    best_flex = _build_cand(True)
-
-            if best_strict is not None:
-                return best_strict
-
-        return best_strict if best_strict is not None else best_flex
+            return {
+                "source": source_name,
+                "symbol": s,
+                "spot": spot,
+                "opt_type": opt_type,
+                "contract_symbol": str(row.get("contractSymbol", "")),
+                "expiry": exp_str,
+                "dte": dte,
+                "strike": strike,
+                "delta": 0.0,
+                "iv_pct": 0.0,
+                "market_align": market_align,
+                "stock_entry": stock_entry,
+                "stock_sl": stock_sl,
+                "opt_entry": mid,
+                "opt_sl": opt_sl,
+                "opt_tp1": opt_tp1,
+                "opt_tp2": opt_tp2,
+                "contracts": contracts,
+                "risk_usd": actual_risk,
+                "spread_note": "",
+            }
+        return None
     except Exception:
         return None
 
@@ -693,8 +609,6 @@ with st.sidebar:
     tp2_pct = st.slider("هدف 2 للعقد (+%)", 60, 150, 90, step=10)
     max_dte = st.slider("أقصى مدة انتهاء للعقد (أيام)", 1, 30, 8, step=1)
     exclude_counter_trend = st.checkbox("استبعاد الفرص عكس اتجاه السوق 🔴", value=True)
-    max_spread_pct = st.slider("أقصى سبريد مسموح (%)", 5.0, 30.0, 15.0, step=1.0)
-    min_oi = st.number_input("أدنى Open Interest", min_value=0, value=10, step=10)
     auto_log = st.checkbox("تسجيل العقود المقترحة تلقائياً", value=True)
     tg_alerts = st.checkbox("تنبيهات تيليجرام للفرص الجاهزة", value=True)
     if st.button("📩 اختبار إشعار تيليجرام", use_container_width=True):
@@ -711,7 +625,7 @@ with st.sidebar:
 trades_df = update_option_trades()
 
 if run_scan or "co_contracts" not in st.session_state:
-    with st.spinner("⚡ جاري قراءة فرص الشاشتين واختيار أفضل عقود الأوبشن بالسيولة والدلتا..."):
+    with st.spinner("⚡ جاري قراءة فرص الشاشتين واختيار أفضل عقود الأوبشن بأقرب سترايك وانتهاء..."):
         raw_sigs = load_upstream_signals(min_term_sc, min_sw_sc)
         skipped_counter = 0
         up_sigs = []
@@ -729,7 +643,7 @@ if run_scan or "co_contracts" not in st.session_state:
                         select_best_option_contract,
                         s["symbol"], s["direction"], s["source"], s["stock_entry"], s["stock_sl"],
                         s["market_align"], account_size, risk_pct, hard_sl_pct, tp1_pct, tp2_pct,
-                        max_spread_pct, min_oi, max_dte,
+                        max_dte,
                     )
                     for s in up_sigs
                 ]
@@ -756,7 +670,7 @@ if run_scan or "co_contracts" not in st.session_state:
                             f"⚡ <b>اوبشن كارلوس — {c['symbol']} ({c['opt_type']})</b>\n"
                             f"🔗 المصدر: {c['source']} ({c['score_lbl']}) | {c['market_align']}\n"
                             f"📄 العقد: <code>{c['strike']} {c['opt_type']}</code> | انتهاء <b>{c['expiry']}</b> ({c['dte']} يوم)\n"
-                            f"💵 سعر العقد: <code>${c['opt_entry']}</code> | Delta: <b>{c['delta']}</b> | IV: <b>{c['iv_pct']}%</b>\n"
+                            f"💵 سعر العقد: <code>${c['opt_entry']}</code>\n"
                             f"🛑 وقف العقد: <code>${c['opt_sl']}</code> (أو وقف السهم <code>${c['stock_sl']}</code>)\n"
                             f"✅ هدف 1: <code>${c['opt_tp1']}</code> | هدف 2: <code>${c['opt_tp2']}</code>\n"
                             f"📦 الحجم: <b>{c['contracts']} عقد</b> (مخاطرة ${c['risk_usd']})"
@@ -796,14 +710,14 @@ with tab1:
             sl_est = round(sp * (0.98 if m_dir == "شراء" else 1.02), 2)
             man_res = select_best_option_contract(
                 m_sym, m_dir, m_style, sp, sl_est, "يدوي",
-                account_size, risk_pct, hard_sl_pct, tp1_pct, tp2_pct, max_spread_pct, min_oi, max_dte,
+                account_size, risk_pct, hard_sl_pct, tp1_pct, tp2_pct, max_dte,
             )
             if man_res:
                 man_res["is_ready"] = True
                 man_res["score_lbl"] = "يدوي"
                 st.session_state["co_manual_pick"] = man_res
             else:
-                st.warning(f"لم يُعثر على عقد لـ {m_sym} يحقق شروط السيولة والسبريد والدلتا.")
+                st.warning(f"لم يُعثر على عقد لـ {m_sym} لهذا السهم في السلسلة الحالية.")
 
     if "co_manual_pick" in st.session_state:
         contracts_display = [st.session_state["co_manual_pick"]] + contracts_list
@@ -829,23 +743,22 @@ with tab1:
     c4.metric("آخر تحديث", st.session_state.get("co_last_update", "-"))
 
     if not contracts_display:
-        st.info("لا توجد فرص أسهم نشطة أو مطابقة لشروط السيولة في الشاشتين حالياً — يمكنك استخدام الفحص اليدوي أعلاه.")
+        st.info("لا توجد فرص أسهم نشطة في الشاشتين حالياً — يمكنك استخدام الفحص اليدوي أعلاه.")
     else:
         for idx_c, c in enumerate(contracts_display):
             type_pill = "<span class='pill-green'>CALL 🟢</span>" if c["opt_type"] == "Call" else "<span class='pill-red'>PUT 🔴</span>"
             ready_pill = "<span class='pill-purple'>🚀 السهم جاهز الآن</span>" if c.get("is_ready") else "<span class='pill-gold'>⏳ بانتظار دخول السهم</span>"
-            notes_line = f"<br><span style='color:#fbbf24;'>{c['wall_warn']} {c['spread_note']}</span>" if (c.get("wall_warn") or c.get("spread_note")) else ""
             st.markdown(
                 f"<div class='opt-card' style='border-color:{'#10b981' if c.get('is_ready') else '#334155'};'>"
                 f"<div style='display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:6px;'>"
                 f"<strong style='font-size:1.08rem;'>{c['symbol']} (${c['spot']}) — سترايك {c['strike']} | {c['expiry']} ({c['dte']} يوم)</strong>"
                 f"<div>{type_pill} {ready_pill} <span class='pill-neutral'>{c['source']} ({c['score_lbl']})</span></div></div>"
                 f"<div style='font-size:0.9rem; color:#cbd5e1; line-height:1.8;'>"
-                f"<b>العقد:</b> <code>{c['contract_symbol']}</code> | <b>Delta:</b> {c['delta']} | <b>IV:</b> {c['iv_pct']}% | <b>OI:</b> {c['oi']} | <b>السبريد:</b> {c['spread_pct']}%<br>"
+                f"<b>العقد:</b> <code>{c['contract_symbol']}</code> | <b>دخول السهم:</b> <code>${c['stock_entry']}</code><br>"
                 f"<b>دخول العقد:</b> <code>${c['opt_entry']}</code> | <b>وقف العقد:</b> <code>${c['opt_sl']}</code> (أو وقف السهم ${c['stock_sl']}) | "
                 f"<b>هدف 1 (50%+BE):</b> <code>${c['opt_tp1']}</code> | <b>هدف 2:</b> <code>${c['opt_tp2']}</code><br>"
                 f"<b>الحجم المقترح:</b> <b>{c['contracts']} عقد</b> (مخاطرة ${c['risk_usd']}) | <b>السوق:</b> {c['market_align']}"
-                f"{notes_line}</div></div>",
+                f"</div></div>",
                 unsafe_allow_html=True,
             )
 
