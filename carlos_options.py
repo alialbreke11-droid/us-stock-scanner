@@ -143,17 +143,31 @@ def send_telegram_message(text: str) -> bool:
 
 def _gh_read_csv(filename: str) -> tuple[pd.DataFrame | None, str | None]:
     token, repo = _get_gh_config()
-    if not token:
-        return None, None
-    url = f"https://api.github.com/repos/{repo}/contents/{filename}"
+    if token:
+        url = f"https://api.github.com/repos/{repo}/contents/{filename}"
+        try:
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "CARLOS-OPTIONS"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            content = base64.b64decode(data["content"]).decode("utf-8-sig")
+            return pd.read_csv(io.StringIO(content)), data.get("sha")
+        except Exception:
+            pass
+    # احتياطي للمستودعات العامة أو القراءة المحلية
     try:
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "CARLOS-OPTIONS"})
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        content = base64.b64decode(data["content"]).decode("utf-8-sig")
-        return pd.read_csv(io.StringIO(content)), data.get("sha")
+        raw_url = f"https://raw.githubusercontent.com/{repo}/main/{filename}?t={int(time.time())}"
+        req_raw = urllib.request.Request(raw_url, headers={"User-Agent": "CARLOS-OPTIONS", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req_raw, timeout=8) as resp:
+            raw_txt = resp.read().decode("utf-8-sig")
+        return pd.read_csv(io.StringIO(raw_txt)), None
     except Exception:
-        return None, None
+        pass
+    if os.path.exists(filename):
+        try:
+            return pd.read_csv(filename), None
+        except Exception:
+            pass
+    return None, None
 
 
 def _gh_write_csv(df: pd.DataFrame, filename: str) -> None:
@@ -455,16 +469,20 @@ def select_best_option_contract(
 # ==============================================================================
 # جلب الفرص تلقائياً من الشاشتين (TERMINAL + SWING)
 # ==============================================================================
-def load_upstream_signals(min_terminal_score: int, min_swing_score: int) -> list[dict]:
+def load_upstream_signals(min_terminal_score: int, min_swing_score: int) -> tuple[list[dict], str]:
     signals = []
     # 1. CARLOS TERMINAL
     df_u, _ = _gh_read_csv(UNICORN_TRADES_FILE)
+    u_tot, u_act = 0, 0
     if df_u is not None and not df_u.empty:
+        u_tot = len(df_u)
+        df_u["status"] = df_u.get("status", "").astype(str).str.strip()
         df_u["score"] = pd.to_numeric(df_u.get("score", 0), errors="coerce").fillna(0).astype(int)
         sub_u = df_u[
             (df_u["status"].isin(["نشطة", "بانتظار الدخول ⏳"]))
             & (df_u["score"] >= min_terminal_score)
         ]
+        u_act = len(sub_u)
         for _, r in sub_u.iterrows():
             sym = _display_symbol(r.get("symbol", ""))
             if not sym or sym.endswith("-USD") or "=" in sym:
@@ -472,22 +490,26 @@ def load_upstream_signals(min_terminal_score: int, min_swing_score: int) -> list
             signals.append({
                 "source": "CARLOS TERMINAL 🫆",
                 "symbol": sym,
-                "direction": str(r.get("direction", "شراء")),
+                "direction": str(r.get("direction", "شراء")).strip(),
                 "stock_entry": float(r.get("entry") or 0),
                 "stock_sl": float(r.get("stop_loss") or 0),
-                "market_align": str(r.get("market_align", "غير مصنف")) or "غير مصنف",
-                "is_ready": (str(r.get("status", "")) == "نشطة"),
+                "market_align": str(r.get("market_align", "غير مصنف")).strip() or "غير مصنف",
+                "is_ready": (str(r.get("status", "")).strip() == "نشطة"),
                 "score_lbl": f"{int(r['score'])}%",
             })
 
     # 2. CARLOS SWING
     df_s, _ = _gh_read_csv(SWING_TRADES_FILE)
+    s_tot, s_act = 0, 0
     if df_s is not None and not df_s.empty:
+        s_tot = len(df_s)
+        df_s["status"] = df_s.get("status", "").astype(str).str.strip()
         df_s["score_10"] = pd.to_numeric(df_s.get("score_10", 0), errors="coerce").fillna(0).astype(int)
         sub_s = df_s[
             (df_s["status"].isin(["نشطة", "بانتظار الدخول ⏳"]))
             & (df_s["score_10"] >= min_swing_score)
         ]
+        s_act = len(sub_s)
         for _, r in sub_s.iterrows():
             sym = _display_symbol(r.get("symbol", ""))
             if not sym:
@@ -495,14 +517,15 @@ def load_upstream_signals(min_terminal_score: int, min_swing_score: int) -> list
             signals.append({
                 "source": "CARLOS SWING 💰",
                 "symbol": sym,
-                "direction": str(r.get("direction", "شراء")),
+                "direction": str(r.get("direction", "شراء")).strip(),
                 "stock_entry": float(r.get("entry") or 0),
                 "stock_sl": float(r.get("stop_loss") or 0),
-                "market_align": str(r.get("market_align", "غير مصنف")) or "غير مصنف",
-                "is_ready": (str(r.get("status", "")) == "نشطة"),
+                "market_align": str(r.get("market_align", "غير مصنف")).strip() or "غير مصنف",
+                "is_ready": (str(r.get("status", "")).strip() == "نشطة"),
                 "score_lbl": f"{int(r['score_10'])}/10",
             })
-    return signals
+    diag = f"TERMINAL: {u_act}/{u_tot} | SWING: {s_act}/{s_tot}"
+    return signals, diag
 
 
 def get_live_option_price(symbol: str, expiry: str, strike: float, opt_type: str, contract_symbol: str) -> float | None:
@@ -626,7 +649,7 @@ trades_df = update_option_trades()
 
 if run_scan or "co_contracts" not in st.session_state:
     with st.spinner("⚡ جاري قراءة فرص الشاشتين واختيار أفضل عقود الأوبشن بأقرب سترايك وانتهاء..."):
-        raw_sigs = load_upstream_signals(min_term_sc, min_sw_sc)
+        raw_sigs, up_diag = load_upstream_signals(min_term_sc, min_sw_sc)
         skipped_counter = 0
         up_sigs = []
         for s in raw_sigs:
@@ -679,6 +702,7 @@ if run_scan or "co_contracts" not in st.session_state:
                             sent.add(k)
 
         st.session_state["co_up_count"] = len(raw_sigs)
+        st.session_state["co_up_diag"] = up_diag
         st.session_state["co_skipped_counter"] = skipped_counter
         st.session_state["co_no_chain"] = no_chain_syms
         st.session_state["co_up_syms"] = [f"{s['symbol']} ({s['direction']})" for s in up_sigs]
@@ -728,7 +752,8 @@ with tab1:
     up_syms = st.session_state.get("co_up_syms", [])
     sk_cnt = st.session_state.get("co_skipped_counter", 0)
     nc_syms = st.session_state.get("co_no_chain", [])
-    diag_parts = [f"📡 الفرص المسحوبة من الشاشتين: **{up_cnt}**"]
+    up_diag = st.session_state.get("co_up_diag", "")
+    diag_parts = [f"📡 الفرص المسحوبة من الشاشتين: **{up_cnt}**" + (f" ({up_diag})" if up_diag else "")]
     if sk_cnt:
         diag_parts.append(f"مستبعدة عكس الاتجاه 🔴: **{sk_cnt}**")
     if up_syms:
