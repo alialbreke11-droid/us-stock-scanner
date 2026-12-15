@@ -1,3 +1,3 @@
 ﻿id,source,symbol,opt_type,contract_symbol,expiry,dte,strike,delta,iv_pct,market_align,open_time,close_time,stock_entry,stock_sl,opt_entry,opt_sl,opt_tp1,opt_tp2,contracts,risk_usd,tp1_hit,exit_price,status,pnl_pct,notes
 1797348248709,CARLOS TERMINAL 🫆,ZM,Put,ZM261218P00086000,2026-12-18,3,86.0,0.0,0.0,مع الاتجاه 🟢,2026-12-15 15:24,2026-12-15 16:58,86.79,87.6663025,1.25,0.81,1.81,2.38,2,88.0,False,0.83,وقف خسارة ❌,-33.6,
-1797348249262,CARLOS TERMINAL 🫆,DLTR,Put,DLTR261218P00146000,2026-12-18,3,146.0,0.0,0.0,مع الاتجاه 🟢,2026-12-15 15:24,,146.76,147.36070999999998,2.4,1.56,3.48,4.56,1,84.0,False,,نشط,0.0,
+1797348249262,CARLOS TERMINAL 🫆,DLTR,Put,DLTR261218P00146000,2026-12-18,3,146.0,0.0,0.0,مع الاتجاه 🟢,2026-12-15 15:24,,146.76,147.36070999999998,2.4,1.56,3.48,4.56,1,84.0,True,,هدف 1 (نصف + BE) 🎯,22.5,
