@@ -24,6 +24,7 @@ TRADE_COLUMNS = [
 ]
 
 WATCHLIST = [
+    "SPX", "NDX", "SPY", "QQQ",
     "NVDA", "AAPL", "TSLA", "MSFT", "AMZN", "META", "GOOGL", "CRWD", "RDDT",
     "XOM", "ARM", "FSLR", "ANET", "AVGO", "LOW", "SBUX", "DLTR", "CVX",
     "SPCX", "ADBE", "SNDX", "MRVL", "KLAC", "AEM", "ZM", "NUE", "APD",
@@ -85,7 +86,8 @@ def _fetch_alpaca(symbol: str, interval: str, days_back: int = 30, limit: int = 
 
 def fetch_ohlcv(symbol: str, interval: str, period: str = "60d") -> pd.DataFrame:
     s = symbol.upper().strip()
-    if not s.startswith("^") and interval in ("1m", "15m", "30m", "1h"):
+    is_idx = s.startswith("^") or s in ("SPX", "NDX")
+    if not is_idx and interval in ("1m", "15m", "30m", "1h"):
         days_back = 5 if interval == "1m" else (25 if interval in ("15m", "30m") else 65)
         df_a = _fetch_alpaca(s, interval, days_back=days_back, limit=500)
         if not df_a.empty:
@@ -93,7 +95,8 @@ def fetch_ohlcv(symbol: str, interval: str, period: str = "60d") -> pd.DataFrame
     try:
         yf_int = "1h" if interval == "4h" else interval
         yf_per = "60d" if interval == "4h" else period
-        df = yf.download(s, period=yf_per, interval=yf_int, progress=False, auto_adjust=False, threads=False, timeout=8)
+        yf_sym = "^GSPC" if s in ("SPX", "^SPX") else ("^NDX" if s in ("NDX", "^NDX") else s)
+        df = yf.download(yf_sym, period=yf_per, interval=yf_int, progress=False, auto_adjust=False, threads=False, timeout=8)
         if df is None or df.empty:
             return pd.DataFrame()
         if isinstance(df.columns, pd.MultiIndex):
