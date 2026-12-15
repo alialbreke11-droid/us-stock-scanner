@@ -442,7 +442,7 @@ def _get_alpaca_config() -> tuple[str, str]:
 
 def is_us_equity_symbol(symbol: str) -> bool:
     s = symbol.upper().strip()
-    return not (s.endswith("-USD") or "=" in s or s.startswith("^"))
+    return not (s.endswith("-USD") or "=" in s or s.startswith("^") or s in ("SPX", "NDX"))
 
 
 def _fetch_alpaca_bars(symbol: str, interval: str, days_back: int = 20, limit: int = 300) -> pd.DataFrame:
@@ -537,7 +537,9 @@ def fetch_ohlcv(symbol: str, interval: str, period: str = "10d") -> pd.DataFrame
         if interval == "4h":
             yf_interval = "1h"
             yf_period = "60d"
-        df = yf.download(symbol, period=yf_period, interval=yf_interval, progress=False, auto_adjust=False, threads=False, timeout=8)
+        s_up = symbol.upper().strip()
+        yf_sym = "^GSPC" if s_up in ("SPX", "^SPX") else ("^NDX" if s_up in ("NDX", "^NDX") else symbol)
+        df = yf.download(yf_sym, period=yf_period, interval=yf_interval, progress=False, auto_adjust=False, threads=False, timeout=8)
         if df is None or df.empty:
             return pd.DataFrame()
         if isinstance(df.columns, pd.MultiIndex):
@@ -1300,7 +1302,7 @@ def update_active_trades_status() -> None:
 # ==============================================================================
 # الشريط الجانبي (إعدادات نموذج اليونيكورن)
 # ==============================================================================
-US_STOCKS_DEFAULT = "NVDA, AAPL, TSLA, MSFT, AMZN, META, GOOGL, CRWD, RDDT, XOM, ARM, FSLR, ANET, AVGO, LOW, SBUX, DLTR, CVX, SPCX, ADBE, SNDX, MRVL, KLAC, AEM, ZM, NUE, APD, QCOM, SHOP, ABNB, LYFT, SNOW, DOCU, CSCO, INTC"
+US_STOCKS_DEFAULT = "SPX, NDX, SPY, QQQ, NVDA, AAPL, TSLA, MSFT, AMZN, META, GOOGL, CRWD, RDDT, XOM, ARM, FSLR, ANET, AVGO, LOW, SBUX, DLTR, CVX, SPCX, ADBE, SNDX, MRVL, KLAC, AEM, ZM, NUE, APD, QCOM, SHOP, ABNB, LYFT, SNOW, DOCU, CSCO, INTC"
 FUTURES_DEFAULT = "ES=F, NQ=F, CL=F, YM=F, GC=F, BTC-USD, ETH-USD"
 CRYPTO_GOLD_DEFAULT = "BTC-USD, ETH-USD, SOL-USD, XRP-USD, GC=F, SI=F, NQ=F, ES=F"
 
