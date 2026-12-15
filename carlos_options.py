@@ -260,10 +260,33 @@ def add_option_trade(item: dict, init_status: str) -> None:
 # ==============================================================================
 # بيانات الأسهم (Alpaca + yfinance) وحساب Black-Scholes Delta & GEX Walls
 # ==============================================================================
+INDEX_YF_MAP = {
+    "SPX": "^SPX",
+    "^SPX": "^SPX",
+    "NDX": "^NDX",
+    "^NDX": "^NDX",
+}
+
+
+def _display_symbol(symbol: str) -> str:
+    s = str(symbol or "").upper().strip()
+    if s in ("^SPX", "SPX"):
+        return "SPX"
+    if s in ("^NDX", "NDX"):
+        return "NDX"
+    return s
+
+
+def _yf_option_ticker(symbol: str) -> str:
+    s = str(symbol or "").upper().strip()
+    return INDEX_YF_MAP.get(s, s)
+
+
 def get_live_stock_price(symbol: str) -> float | None:
-    s = symbol.upper().strip()
+    s = _display_symbol(symbol)
+    is_idx = s in ("SPX", "NDX")
     key, sec = _get_alpaca_config()
-    if key and sec:
+    if not is_idx and key and sec:
         try:
             start_iso = (datetime.utcnow() - timedelta(days=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
             url = f"https://data.alpaca.markets/v2/stocks/{s}/bars?timeframe=1Min&start={start_iso}&limit=5&feed=iex&adjustment=raw&sort=desc"
@@ -274,14 +297,16 @@ def get_live_stock_price(symbol: str) -> float | None:
                 return round(float(bars[0]["c"]), 2)
         except Exception:
             pass
-    try:
-        df = yf.download(s, period="5d", interval="15m", progress=False, auto_adjust=False, threads=False, timeout=8)
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        if not df.empty:
-            return round(float(df["Close"].iloc[-1]), 2)
-    except Exception:
-        pass
+    yf_cands = ["^SPX", "^GSPC"] if s == "SPX" else (["^NDX"] if s == "NDX" else [s])
+    for yf_sym in yf_cands:
+        try:
+            df = yf.download(yf_sym, period="5d", interval="15m", progress=False, auto_adjust=False, threads=False, timeout=8)
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            if not df.empty:
+                return round(float(df["Close"].iloc[-1]), 2)
+        except Exception:
+            continue
     return None
 
 
@@ -326,8 +351,9 @@ def select_best_option_contract(
     max_spread_pct: float,
     min_oi: int,
 ) -> dict | None:
-    s = symbol.upper().strip()
-    if s.endswith("-USD") or "=" in s or s.startswith("^"):
+    s = _display_symbol(symbol)
+    yf_sym = _yf_option_ticker(s)
+    if s.endswith("-USD") or "=" in s or (s.startswith("^") and yf_sym not in ("^SPX", "^NDX")):
         return None
     spot = get_live_stock_price(s) or stock_entry
     if not spot or spot <= 0:
@@ -337,10 +363,10 @@ def select_best_option_contract(
     is_swing = "SWING" in source_name
     dte_min, dte_max = (18, 45) if is_swing else (2, 10)
     target_dte = 28 if is_swing else 5
-    delta_lo, delta_hi = (0.52, 0.68) if is_swing else (0.42, 0.58)
+    delta_lo, delta_hi = (0.48, 0.68) if is_swing else (0.40, 0.60)
 
     try:
-        tk = yf.Ticker(s)
+        tk = yf.Ticker(yf_sym)
         exps = tk.options
         if not exps:
             return None
@@ -395,6 +421,7 @@ def select_best_option_contract(
             if df_c is None or df_c.empty:
                 continue
             t_years = max(dte / 365.0, 1.0 / 365.0)
+            has_any_oi = bool((pd.to_numeric(df_c.get("openInterest", 0), errors="coerce").fillna(0) >= min_oi).any())
             for _, row in df_c.iterrows():
                 bid = float(row.get("bid") or 0)
                 ask = float(row.get("ask") or 0)
@@ -405,13 +432,16 @@ def select_best_option_contract(
                 strike = float(row.get("strike") or 0)
 
                 mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else round(last_p, 2)
-                if mid <= 0.15 or strike <= 0:
+                if mid <= 0.10 or strike <= 0:
                     continue
-                spread_pct = ((ask - bid) / mid) * 100.0 if (bid > 0 and ask > 0) else 5.0
-                if spread_pct > max_spread_pct or oi < min_oi:
+                spread_pct = ((ask - bid) / mid) * 100.0 if (bid > 0 and ask > 0) else 4.0
+                if spread_pct > max_spread_pct:
+                    continue
+                if has_any_oi and oi < min_oi:
                     continue
 
-                delta = _bs_delta(spot, strike, t_years, iv, opt_type)
+                eff_iv = iv if iv > 0.02 else 0.35
+                delta = _bs_delta(spot, strike, t_years, eff_iv, opt_type)
                 abs_d = abs(delta)
                 if not (delta_lo <= abs_d <= delta_hi):
                     continue
@@ -491,7 +521,7 @@ def load_upstream_signals(min_terminal_score: int, min_swing_score: int) -> list
             & (df_u["score"] >= min_terminal_score)
         ]
         for _, r in sub_u.iterrows():
-            sym = str(r.get("symbol", "")).upper().strip()
+            sym = _display_symbol(r.get("symbol", ""))
             if not sym or sym.endswith("-USD") or "=" in sym:
                 continue
             signals.append({
@@ -514,7 +544,7 @@ def load_upstream_signals(min_terminal_score: int, min_swing_score: int) -> list
             & (df_s["score_10"] >= min_swing_score)
         ]
         for _, r in sub_s.iterrows():
-            sym = str(r.get("symbol", "")).upper().strip()
+            sym = _display_symbol(r.get("symbol", ""))
             if not sym:
                 continue
             signals.append({
@@ -532,7 +562,7 @@ def load_upstream_signals(min_terminal_score: int, min_swing_score: int) -> list
 
 def get_live_option_price(symbol: str, expiry: str, strike: float, opt_type: str, contract_symbol: str) -> float | None:
     try:
-        ch = yf.Ticker(symbol).option_chain(expiry)
+        ch = yf.Ticker(_yf_option_ticker(symbol)).option_chain(expiry)
         df = ch.calls if opt_type == "Call" else ch.puts
         if df is None or df.empty:
             return None
@@ -625,15 +655,15 @@ def update_option_trades() -> pd.DataFrame:
 # ==============================================================================
 with st.sidebar:
     st.header("⚙️ إعدادات اوبشن كارلوس ⚡️")
-    min_term_sc = st.slider("حد تقييم CARLOS TERMINAL (%)", 65, 95, 80, step=5)
-    min_sw_sc = st.slider("حد تقييم CARLOS SWING (من 10)", 6, 10, 8, step=1)
+    min_term_sc = st.slider("حد تقييم CARLOS TERMINAL (%)", 65, 95, 70, step=5)
+    min_sw_sc = st.slider("حد تقييم CARLOS SWING (من 10)", 6, 10, 6, step=1)
     account_size = st.number_input("رأس المال ($)", min_value=500.0, value=10000.0, step=500.0)
     risk_pct = st.slider("نسبة المخاطرة للعقد (%)", 0.5, 2.0, 1.0, step=0.25)
     hard_sl_pct = st.slider("وقف حماية العقد (%)", 20, 50, 35, step=5)
     tp1_pct = st.slider("هدف 1 للعقد (+%)", 25, 80, 45, step=5)
     tp2_pct = st.slider("هدف 2 للعقد (+%)", 60, 150, 90, step=10)
     max_spread_pct = st.slider("أقصى سبريد مسموح (%)", 3.0, 15.0, 8.0, step=1.0)
-    min_oi = st.number_input("أدنى Open Interest", min_value=20, value=100, step=50)
+    min_oi = st.number_input("أدنى Open Interest", min_value=0, value=20, step=20)
     auto_log = st.checkbox("تسجيل العقود المقترحة تلقائياً", value=True)
     tg_alerts = st.checkbox("تنبيهات تيليجرام للفرص الجاهزة", value=True)
     if st.button("📩 اختبار إشعار تيليجرام", use_container_width=True):
@@ -693,6 +723,8 @@ if run_scan or "co_contracts" not in st.session_state:
                         if send_telegram_message(msg):
                             sent.add(k)
 
+        st.session_state["co_up_count"] = len(up_sigs)
+        st.session_state["co_up_syms"] = [f"{s['symbol']} ({s['direction']})" for s in up_sigs]
         st.session_state["co_contracts"] = contracts_out
         st.session_state["co_last_update"] = datetime.now().strftime("%H:%M:%S")
 
@@ -710,17 +742,32 @@ with tab1:
         st.session_state.pop("co_contracts", None)
         st.rerun()
 
-    # فحص يدوي سريع لأي سهم
-    with st.expander("🔎 فحص عقد يدوي لأي سهم"):
+    # فحص يدوي سريع لأي سهم أو مؤشر (SPX / NDX)
+    with st.expander("🔎 فحص عقد يدوي (سهم أو مؤشر SPX / NDX)"):
         mc1, mc2, mc3, mc4 = st.columns([2, 1, 1, 1])
-        m_sym = mc1.text_input("الرمز", value="NVDA").strip().upper()
+        m_sym = _display_symbol(mc1.text_input("الرمز (مثل NVDA, SPX, NDX)", value="NVDA"))
         m_dir = mc2.selectbox("الاتجاه", ["شراء", "بيع"])
         m_style = mc3.selectbox("الأسلوب", ["CARLOS TERMINAL 🫆", "CARLOS SWING 💰"])
+        quick_pick = None
         if mc4.button("جلب العقد", use_container_width=True):
-            sp = get_live_stock_price(m_sym) or 100.0
-            sl_est = round(sp * (0.98 if m_dir == "شراء" else 1.02), 2)
+            quick_pick = (m_sym, m_dir)
+
+        qc1, qc2, qc3, qc4 = st.columns(4)
+        if qc1.button("🟢 SPX Call", use_container_width=True):
+            quick_pick = ("SPX", "شراء")
+        if qc2.button("🔴 SPX Put", use_container_width=True):
+            quick_pick = ("SPX", "بيع")
+        if qc3.button("🟢 NDX Call", use_container_width=True):
+            quick_pick = ("NDX", "شراء")
+        if qc4.button("🔴 NDX Put", use_container_width=True):
+            quick_pick = ("NDX", "بيع")
+
+        if quick_pick:
+            q_sym, q_dir = quick_pick
+            sp = get_live_stock_price(q_sym) or 100.0
+            sl_est = round(sp * (0.98 if q_dir == "شراء" else 1.02), 2)
             man_res = select_best_option_contract(
-                m_sym, m_dir, m_style, sp, sl_est, "يدوي",
+                q_sym, q_dir, m_style, sp, sl_est, "يدوي",
                 account_size, risk_pct, hard_sl_pct, tp1_pct, tp2_pct, max_spread_pct, min_oi,
             )
             if man_res:
@@ -728,13 +775,16 @@ with tab1:
                 man_res["score_lbl"] = "يدوي"
                 st.session_state["co_manual_pick"] = man_res
             else:
-                st.warning("لم يُعثر على عقد يحقق شروط السيولة والسبريد والدلتا.")
+                st.warning(f"لم يُعثر على عقد لـ {q_sym} يحقق شروط السيولة والسبريد والدلتا.")
 
     if "co_manual_pick" in st.session_state:
         contracts_display = [st.session_state["co_manual_pick"]] + contracts_list
     else:
         contracts_display = contracts_list
 
+    up_cnt = st.session_state.get("co_up_count", 0)
+    up_syms = st.session_state.get("co_up_syms", [])
+    st.caption(f"📡 الفرص المسحوبة من الشاشتين: **{up_cnt}**" + (f" ({', '.join(up_syms[:10])})" if up_syms else ""))
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("العقود المقترحة", len(contracts_display))
     c2.metric("Call / Put", f"{sum(1 for c in contracts_display if c['opt_type']=='Call')} 🟢 / {sum(1 for c in contracts_display if c['opt_type']=='Put')} 🔴")
