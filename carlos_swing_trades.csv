@@ -1,0 +1,3 @@
+id,symbol,direction,market_align,open_time,close_time,ob_zone,fvg_zone,score_10,size_label,shares,risk_usd,entry,stop_loss,target_1,target_2,rr_ratio,tp1_hit,exit_price,status,pnl_pct,notes
+1797548362636,GOOGL,بيع,محايد 🟡,2026-12-17 22:59,,284.64 - 287.28,274.92 - 287.70,6,نصف حجم (6–7),14,28.12,285.96,287.88,278.46,276.92,4.71,False,,بانتظار الدخول ⏳,0.0,
+1797548364041,RDDT,بيع,محايد 🟡,2026-12-17 22:59,,98.46 - 101.73,96.16 - 98.93,8,حجم كامل (8–10),36,56.25,100.54,102.08,93.76,90.0,6.84,False,,نشطة,0.0,
