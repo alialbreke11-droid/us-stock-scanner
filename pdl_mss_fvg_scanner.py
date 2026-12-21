@@ -274,6 +274,22 @@ def add_trade(item: dict, market_align: str, init_status: str) -> None:
     ]
     if not active_same.empty:
         return
+    same_ob = df[
+        (df["symbol"] == item["symbol"])
+        & (df["direction"] == item["direction"])
+        & (df["ob_zone"].astype(str).str.strip() == str(item["ob_zone_str"]).strip())
+    ]
+    if not same_ob.empty:
+        return
+    sl_recent = df[
+        (df["symbol"] == item["symbol"])
+        & (df["direction"] == item["direction"])
+        & (df["status"].astype(str).str.contains("وقف", na=False))
+    ]
+    if not sl_recent.empty:
+        sl_dts = pd.to_datetime(sl_recent["close_time"], errors="coerce").dropna()
+        if not sl_dts.empty and (datetime.now() - sl_dts.max()) < timedelta(hours=48):
+            return
     new_row = {
         "id": int(time.time() * 1000),
         "symbol": item["symbol"],
