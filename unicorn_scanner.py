@@ -313,6 +313,7 @@ def add_trade(
         return
 
     df = load_trades()
+    # 1) منع تسجيل نفس الصفقة النشطة/المعلقة
     active_same = df[
         (df["symbol"] == symbol)
         & (df["direction"] == direction)
@@ -320,6 +321,24 @@ def add_trade(
     ]
     if not active_same.empty:
         return
+    # 2) منع تكرار نفس منطقة التداخل نهائياً (حتى لو أُغلقت بوقف أو هدف)
+    same_zone = df[
+        (df["symbol"] == symbol)
+        & (df["direction"] == direction)
+        & (df["overlap_zone"].astype(str).str.strip() == str(overlap_zone).strip())
+    ]
+    if not same_zone.empty:
+        return
+    # 3) فترة تهدئة 12 ساعة بعد ضرب الوقف لنفس الرمز والاتجاه
+    sl_recent = df[
+        (df["symbol"] == symbol)
+        & (df["direction"] == direction)
+        & (df["status"].astype(str).str.contains("وقف", na=False))
+    ]
+    if not sl_recent.empty:
+        sl_dts = pd.to_datetime(sl_recent["close_time"], errors="coerce").dropna()
+        if not sl_dts.empty and (datetime.now() - sl_dts.max()) < timedelta(hours=12):
+            return
 
     new_row = {
         "id": int(time.time() * 1000),
