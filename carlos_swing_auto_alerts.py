@@ -404,7 +404,14 @@ def main() -> None:
                         sent.add(akey)
                         keys_changed = True
                 active_same = df[(df["symbol"] == it["symbol"]) & (df["direction"] == it["direction"]) & (df["status"].isin(["نشطة", "بانتظار الدخول ⏳", "هدف 1 (SL على الدخول) 🎯"]))]
-                if active_same.empty:
+                same_ob = df[(df["symbol"] == it["symbol"]) & (df["direction"] == it["direction"]) & (df["ob_zone"].astype(str).str.strip() == str(it["ob_zone_str"]).strip())]
+                in_cooldown = False
+                sl_recent = df[(df["symbol"] == it["symbol"]) & (df["direction"] == it["direction"]) & (df["status"].astype(str).str.contains("وقف", na=False))]
+                if not sl_recent.empty:
+                    sl_dts = pd.to_datetime(sl_recent["close_time"], errors="coerce").dropna()
+                    if not sl_dts.empty and (datetime.now() - sl_dts.max()) < timedelta(hours=48):
+                        in_cooldown = True
+                if active_same.empty and same_ob.empty and not in_cooldown:
                     row = {
                         "id": int(time.time() * 1000), "symbol": it["symbol"], "direction": it["direction"],
                         "market_align": it["market_align"], "open_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
