@@ -446,7 +446,28 @@ def main() -> None:
                 & (df["source"] == c["source"])
                 & (df["status"].isin(["نشط", "بانتظار دخول السهم ⏳", "هدف 1 (نصف + BE) 🎯"]))
             ]
-            if active_same.empty:
+            same_setup = df[
+                (df["symbol"] == c["symbol"])
+                & (df["opt_type"] == c["opt_type"])
+                & (df["source"] == c["source"])
+                & (
+                    (df["contract_symbol"].astype(str).str.strip() == str(c["contract_symbol"]).strip())
+                    | ((df["stock_entry"] - float(c["stock_entry"])).abs() < 0.01)
+                )
+            ]
+            in_cooldown = False
+            cool_h = 48 if "SWING" in str(c["source"]) else 12
+            sl_recent = df[
+                (df["symbol"] == c["symbol"])
+                & (df["opt_type"] == c["opt_type"])
+                & (df["source"] == c["source"])
+                & (df["status"].astype(str).str.contains("وقف", na=False))
+            ]
+            if not sl_recent.empty:
+                sl_dts = pd.to_datetime(sl_recent["close_time"], errors="coerce").dropna()
+                if not sl_dts.empty and (datetime.now() - sl_dts.max()) < timedelta(hours=cool_h):
+                    in_cooldown = True
+            if active_same.empty and same_setup.empty and not in_cooldown:
                 init_st = "نشط" if c["is_ready"] else "بانتظار دخول السهم ⏳"
                 new_row = {
                     "id": int(time.time() * 1000),
