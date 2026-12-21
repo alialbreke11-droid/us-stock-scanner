@@ -239,6 +239,28 @@ def add_option_trade(item: dict, init_status: str) -> None:
     ]
     if not active_same.empty:
         return
+    same_setup = df[
+        (df["symbol"] == item["symbol"])
+        & (df["opt_type"] == item["opt_type"])
+        & (df["source"] == item["source"])
+        & (
+            (df["contract_symbol"].astype(str).str.strip() == str(item["contract_symbol"]).strip())
+            | ((df["stock_entry"] - float(item["stock_entry"])).abs() < 0.01)
+        )
+    ]
+    if not same_setup.empty:
+        return
+    cool_h = 48 if "SWING" in str(item["source"]) else 12
+    sl_recent = df[
+        (df["symbol"] == item["symbol"])
+        & (df["opt_type"] == item["opt_type"])
+        & (df["source"] == item["source"])
+        & (df["status"].astype(str).str.contains("وقف", na=False))
+    ]
+    if not sl_recent.empty:
+        sl_dts = pd.to_datetime(sl_recent["close_time"], errors="coerce").dropna()
+        if not sl_dts.empty and (datetime.now() - sl_dts.max()) < timedelta(hours=cool_h):
+            return
     new_row = {
         "id": int(time.time() * 1000),
         "source": item["source"],
