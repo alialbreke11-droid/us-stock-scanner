@@ -549,7 +549,22 @@ def main() -> None:
                     & (trades_df["direction"] == item["direction"])
                     & (trades_df["status"].isin(["نشطة", "بانتظار الدخول ⏳"]))
                 ]
-                if active_same.empty:
+                same_zone = trades_df[
+                    (trades_df["symbol"] == item["symbol"])
+                    & (trades_df["direction"] == item["direction"])
+                    & (trades_df["overlap_zone"].astype(str).str.strip() == str(oz).strip())
+                ]
+                in_cooldown = False
+                sl_recent = trades_df[
+                    (trades_df["symbol"] == item["symbol"])
+                    & (trades_df["direction"] == item["direction"])
+                    & (trades_df["status"].astype(str).str.contains("وقف", na=False))
+                ]
+                if not sl_recent.empty:
+                    sl_dts = pd.to_datetime(sl_recent["close_time"], errors="coerce").dropna()
+                    if not sl_dts.empty and (datetime.now() - sl_dts.max()) < timedelta(hours=12):
+                        in_cooldown = True
+                if active_same.empty and same_zone.empty and not in_cooldown:
                     init_st = "نشطة" if "داخل منطقة التداخل" in item["entry_state"] else "بانتظار الدخول ⏳"
                     new_row = {
                         "id": int(time.time() * 1000),
