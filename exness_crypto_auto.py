@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 import urllib.parse
 import urllib.error
@@ -319,6 +320,7 @@ def _detect_sweep(df: pd.DataFrame, direction: str) -> bool:
 # Optional AI Filter (Gemini REST API — Graceful fallback if no GEMINI_API_KEY)
 # ==============================================================================
 _DISCOVERED_MODELS: list[str] | None = None
+_AI_LOCK = threading.Lock()
 
 
 def _discover_gemini_models(api_key: str) -> list[str]:
@@ -368,6 +370,12 @@ def run_ai_review(setup: dict) -> tuple[str, str]:
     if not api_key:
         return "رقمي فقط", "مفتاح GEMINI_API_KEY غير مضاف — تم الاعتماد على التقييم الرقمي الكامل"
 
+    with _AI_LOCK:
+        time.sleep(4.0)
+        return _run_ai_review_locked(setup, api_key)
+
+
+def _run_ai_review_locked(setup: dict, api_key: str) -> tuple[str, str]:
     models = _discover_gemini_models(api_key)
     prompt = (
         "أنت محلل مخاطر كمّي لصفقات الكريبتو على فريم الساعة (1h). "
