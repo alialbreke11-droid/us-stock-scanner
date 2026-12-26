@@ -1,3 +1,0 @@
-﻿id,exness_symbol,binance_symbol,direction,zone_key,open_time,close_time,entry,stop_loss,target_1,target_2,rr_ratio,score_10,btc_gate,funding_pct,oi_change_pct,taker_ratio,ai_verdict,ai_reason,tp1_hit,exit_price,status,r_multiple,pnl_pct,notes
-1798311121264,BTCUSDm,BTCUSDT,شراء,BTCUSDm|شراء|Z301,2026-12-26 18:52,,49213.365,48595.10511,50140.75483,50704.68,2.41,6,صاعد 🟢,,,,رقمي فقط,مفتاح GEMINI_API_KEY غير مضاف — تم الاعتماد على التقييم الرقمي الكامل,False,,بانتظار الدخول ⏳,0.0,0.0,1D متوافق | 4H متوافق | FVG
-1798312409245,ETHUSDm,ETHUSDT,شراء,ETHUSDm|شراء|Z290,2026-12-26 19:13,,1571.175,1552.54097,1599.12604,1625.73,2.93,6,صاعد 🟢,,,,رقمي فقط,تعذر الاتصال بطبقة الذكاء الاصطناعي مؤقتاً,False,,بانتظار الدخول ⏳,0.0,0.0,1D متوافق | 4H متوافق | FVG
