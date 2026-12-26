@@ -331,11 +331,20 @@ def run_ai_review(setup: dict) -> tuple[str, str]:
         '{"verdict": "تأكيد" أو "انتظار" أو "تجاهل", "reason": "سبب مختصر جداً بالعربي لا يتجاوز 16 كلمة"}\n'
         f"البيانات:\n{json.dumps(setup, ensure_ascii=False)}"
     )
-    body = json.dumps({
+    body_fast = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0.1,
-            "maxOutputTokens": 400,
+            "maxOutputTokens": 250,
+            "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingBudget": 0},
+        },
+    }).encode("utf-8")
+    body_std = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 300,
             "responseMimeType": "application/json",
         },
     }).encode("utf-8")
@@ -343,17 +352,18 @@ def run_ai_review(setup: dict) -> tuple[str, str]:
     last_err = ""
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        payload = body_fast if "2.5" in model else body_std
         try:
             req = urllib.request.Request(
                 url,
-                data=body,
+                data=payload,
                 method="POST",
                 headers={
                     "Content-Type": "application/json",
                     "x-goog-api-key": api_key,
                 },
             )
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             parts = data["candidates"][0]["content"]["parts"]
             txt = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
