@@ -2,6 +2,7 @@ import json
 import os
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -322,8 +323,8 @@ def run_ai_review(setup: dict) -> tuple[str, str]:
     if not api_key:
         return "رقمي فقط", "مفتاح GEMINI_API_KEY غير مضاف — تم الاعتماد على التقييم الرقمي الكامل"
 
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash").strip()
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    env_model = os.environ.get("GEMINI_MODEL", "").strip()
+    models = [m for m in [env_model, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"] if m]
     prompt = (
         "أنت محلل مخاطر كمّي لصفقات الكريبتو على فريم الساعة (1h). "
         "راجع الصفقة الرقمية التالية وأجب بصيغة JSON فقط بدون أي نص خارجي:\n"
@@ -332,27 +333,46 @@ def run_ai_review(setup: dict) -> tuple[str, str]:
     )
     body = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 120},
+        "generationConfig": {
+            "temperature": 0.1,
+            "maxOutputTokens": 400,
+            "responseMimeType": "application/json",
+        },
     }).encode("utf-8")
-    try:
-        req = urllib.request.Request(
-            url,
-            data=body,
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        txt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        txt = txt.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(txt)
-        v = str(parsed.get("verdict", "انتظار")).strip()
-        r = str(parsed.get("reason", "")).strip()
-        if v not in ("تأكيد", "انتظار", "تجاهل"):
-            v = "انتظار"
-        return v, r
-    except Exception:
-        return "رقمي فقط", "تعذر الاتصال بطبقة الذكاء الاصطناعي مؤقتاً"
+
+    last_err = ""
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            parts = data["candidates"][0]["content"]["parts"]
+            txt = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            txt = txt.replace("```json", "").replace("```", "").strip()
+            if "{" in txt and "}" in txt:
+                txt = txt[txt.index("{"):txt.rindex("}") + 1]
+            parsed = json.loads(txt)
+            v = str(parsed.get("verdict", "انتظار")).strip()
+            r = str(parsed.get("reason", "")).strip()
+            if v not in ("تأكيد", "انتظار", "تجاهل"):
+                v = "انتظار"
+            return v, r
+        except urllib.error.HTTPError as e:
+            last_err = f"HTTP {e.code} ({model})"
+            continue
+        except Exception as e:
+            last_err = f"{type(e).__name__} ({model})"
+            continue
+    return "رقمي فقط", f"تعذر الاتصال مؤقتاً: {last_err}"
 
 
 # ==============================================================================
