@@ -318,28 +318,63 @@ def _detect_sweep(df: pd.DataFrame, direction: str) -> bool:
 # ==============================================================================
 # Optional AI Filter (Gemini REST API — Graceful fallback if no GEMINI_API_KEY)
 # ==============================================================================
+_DISCOVERED_MODELS: list[str] | None = None
+
+
+def _discover_gemini_models(api_key: str) -> list[str]:
+    global _DISCOVERED_MODELS
+    if _DISCOVERED_MODELS is not None:
+        return _DISCOVERED_MODELS
+    env_model = os.environ.get("GEMINI_MODEL", "").strip()
+    found: list[str] = []
+    try:
+        req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+            headers={"x-goog-api-key": api_key},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        flash_cands = []
+        other_cands = []
+        skip_words = ("embed", "imagen", "veo", "tts", "audio", "live", "robotics", "computer-use", "image")
+        for m in data.get("models", []):
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = str(m.get("name", "")).replace("models/", "").strip()
+            if not name or any(sw in name.lower() for sw in skip_words):
+                continue
+            if "flash" in name.lower():
+                flash_cands.append(name)
+            else:
+                other_cands.append(name)
+        flash_cands.sort(reverse=True)
+        other_cands.sort(reverse=True)
+        found = flash_cands[:4] + other_cands[:2]
+        print("[AI MODELS]", found)
+    except Exception as e:
+        print(f"[AI LIST ERR] {type(e).__name__}: {e}")
+
+    ordered = []
+    for m in ([env_model] if env_model else []) + found + ["gemini-flash-latest"]:
+        if m and m not in ordered:
+            ordered.append(m)
+    _DISCOVERED_MODELS = ordered
+    return _DISCOVERED_MODELS
+
+
 def run_ai_review(setup: dict) -> tuple[str, str]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
         return "رقمي فقط", "مفتاح GEMINI_API_KEY غير مضاف — تم الاعتماد على التقييم الرقمي الكامل"
 
-    env_model = os.environ.get("GEMINI_MODEL", "").strip()
-    models = [m for m in [env_model, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-flash-latest"] if m]
+    models = _discover_gemini_models(api_key)
     prompt = (
         "أنت محلل مخاطر كمّي لصفقات الكريبتو على فريم الساعة (1h). "
         "راجع الصفقة الرقمية التالية وأجب بصيغة JSON فقط بدون أي نص خارجي:\n"
         '{"verdict": "تأكيد" أو "انتظار" أو "تجاهل", "reason": "سبب مختصر جداً بالعربي لا يتجاوز 16 كلمة"}\n'
         f"البيانات:\n{json.dumps(setup, ensure_ascii=False)}"
     )
-    body_fast = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.1,
-            "maxOutputTokens": 250,
-            "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingBudget": 0},
-        },
-    }).encode("utf-8")
     body_std = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -352,47 +387,36 @@ def run_ai_review(setup: dict) -> tuple[str, str]:
     errs = []
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try_payloads = [body_fast, body_std] if "2.5" in model else [body_std]
-        for pi, payload in enumerate(try_payloads):
-            try:
-                req = urllib.request.Request(
-                    url,
-                    data=payload,
-                    method="POST",
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": api_key,
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=25) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                parts = data["candidates"][0]["content"]["parts"]
-                txt = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-                txt = txt.replace("```json", "").replace("```", "").strip()
-                if "{" in txt and "}" in txt:
-                    txt = txt[txt.index("{"):txt.rindex("}") + 1]
-                parsed = json.loads(txt)
-                v = str(parsed.get("verdict", "انتظار")).strip()
-                r = str(parsed.get("reason", "")).strip()
-                if v not in ("تأكيد", "انتظار", "تجاهل"):
-                    v = "انتظار"
-                print(f"[AI OK] {model} -> {v}: {r}")
-                return v, r
-            except urllib.error.HTTPError as e:
-                detail = ""
-                try:
-                    detail = e.read().decode("utf-8")[:120].replace("\n", " ")
-                except Exception:
-                    pass
-                print(f"[AI ERR] {model} p{pi}: HTTP {e.code} {detail}")
-                if e.code == 400 and pi == 0 and len(try_payloads) > 1:
-                    continue
-                errs.append(f"{model}:{e.code}")
-                break
-            except Exception as e:
-                print(f"[AI ERR] {model} p{pi}: {type(e).__name__}: {e}")
-                errs.append(f"{model}:{type(e).__name__}")
-                break
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body_std,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+            )
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            parts = data["candidates"][0]["content"]["parts"]
+            txt = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+            txt = txt.replace("```json", "").replace("```", "").strip()
+            if "{" in txt and "}" in txt:
+                txt = txt[txt.index("{"):txt.rindex("}") + 1]
+            parsed = json.loads(txt)
+            v = str(parsed.get("verdict", "انتظار")).strip()
+            r = str(parsed.get("reason", "")).strip()
+            if v not in ("تأكيد", "انتظار", "تجاهل"):
+                v = "انتظار"
+            print(f"[AI OK] {model} -> {v}: {r}")
+            return v, r
+        except urllib.error.HTTPError as e:
+            errs.append(f"{model}:{e.code}")
+            continue
+        except Exception as e:
+            errs.append(f"{model}:{type(e).__name__}")
+            continue
     return "رقمي فقط", "تعذر AI: " + " | ".join(errs[:3])
 
 
