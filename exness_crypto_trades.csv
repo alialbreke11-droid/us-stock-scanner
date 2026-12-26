@@ -1,2 +1,0 @@
-﻿id,exness_symbol,binance_symbol,direction,zone_key,open_time,close_time,entry,stop_loss,target_1,target_2,rr_ratio,score_10,btc_gate,funding_pct,oi_change_pct,taker_ratio,ai_verdict,ai_reason,tp1_hit,exit_price,status,r_multiple,pnl_pct,notes
-1798314233399,BTCUSDm,BTCUSDT,شراء,BTCUSDm|شراء|Z299,2026-12-26 19:43,,49213.365,48594.78543,50141.23435,50704.68,2.41,6,صاعد 🟢,,,,رقمي فقط,تعذر الاتصال مؤقتاً: TimeoutError (gemini-flash-latest),False,,بانتظار الدخول ⏳,0.0,0.0,1D متوافق | 4H متوافق | FVG
