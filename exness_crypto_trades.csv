@@ -1,0 +1,3 @@
+﻿id,exness_symbol,binance_symbol,direction,zone_key,open_time,close_time,entry,stop_loss,target_1,target_2,rr_ratio,score_10,btc_gate,funding_pct,oi_change_pct,taker_ratio,ai_verdict,ai_reason,tp1_hit,exit_price,status,r_multiple,pnl_pct,notes
+1798316631292,BTCUSDm,BTCUSDT,شراء,BTCUSDm|شراء|Z296,2026-12-26 20:23,,49213.365,48594.14356,50142.19715,50704.68,2.41,6,صاعد 🟢,,,,رقمي فقط,تعذر AI: gemini-omni-flash-preview:429 | gemini-omni-1.2-flash:429 | gemini-omni-1.1-flash:429,False,,بانتظار الدخول ⏳,0.0,0.0,1D متوافق | 4H متوافق | FVG
+1798316631304,BNBUSDm,BNBUSDT,شراء,BNBUSDm|شراء|Z396,2026-12-26 20:23,,465.2,460.95115,471.57327,476.0,2.54,6,صاعد 🟢,,,,تأكيد,تقييم جيد ونطاق RSI مناسب مع توافق الفريمات الكبرى ووجود FVG.,False,,نشطة,0.0,0.0,1D متوافق | 4H متوافق | FVG
