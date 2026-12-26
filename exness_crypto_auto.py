@@ -324,7 +324,7 @@ def run_ai_review(setup: dict) -> tuple[str, str]:
         return "رقمي فقط", "مفتاح GEMINI_API_KEY غير مضاف — تم الاعتماد على التقييم الرقمي الكامل"
 
     env_model = os.environ.get("GEMINI_MODEL", "").strip()
-    models = [m for m in [env_model, "gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"] if m]
+    models = [m for m in [env_model, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-flash-latest"] if m]
     prompt = (
         "أنت محلل مخاطر كمّي لصفقات الكريبتو على فريم الساعة (1h). "
         "راجع الصفقة الرقمية التالية وأجب بصيغة JSON فقط بدون أي نص خارجي:\n"
@@ -349,40 +349,51 @@ def run_ai_review(setup: dict) -> tuple[str, str]:
         },
     }).encode("utf-8")
 
-    last_err = ""
+    errs = []
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        payload = body_fast if "2.5" in model else body_std
-        try:
-            req = urllib.request.Request(
-                url,
-                data=payload,
-                method="POST",
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": api_key,
-                },
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            parts = data["candidates"][0]["content"]["parts"]
-            txt = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
-            txt = txt.replace("```json", "").replace("```", "").strip()
-            if "{" in txt and "}" in txt:
-                txt = txt[txt.index("{"):txt.rindex("}") + 1]
-            parsed = json.loads(txt)
-            v = str(parsed.get("verdict", "انتظار")).strip()
-            r = str(parsed.get("reason", "")).strip()
-            if v not in ("تأكيد", "انتظار", "تجاهل"):
-                v = "انتظار"
-            return v, r
-        except urllib.error.HTTPError as e:
-            last_err = f"HTTP {e.code} ({model})"
-            continue
-        except Exception as e:
-            last_err = f"{type(e).__name__} ({model})"
-            continue
-    return "رقمي فقط", f"تعذر الاتصال مؤقتاً: {last_err}"
+        try_payloads = [body_fast, body_std] if "2.5" in model else [body_std]
+        for pi, payload in enumerate(try_payloads):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=payload,
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": api_key,
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                parts = data["candidates"][0]["content"]["parts"]
+                txt = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                txt = txt.replace("```json", "").replace("```", "").strip()
+                if "{" in txt and "}" in txt:
+                    txt = txt[txt.index("{"):txt.rindex("}") + 1]
+                parsed = json.loads(txt)
+                v = str(parsed.get("verdict", "انتظار")).strip()
+                r = str(parsed.get("reason", "")).strip()
+                if v not in ("تأكيد", "انتظار", "تجاهل"):
+                    v = "انتظار"
+                print(f"[AI OK] {model} -> {v}: {r}")
+                return v, r
+            except urllib.error.HTTPError as e:
+                detail = ""
+                try:
+                    detail = e.read().decode("utf-8")[:120].replace("\n", " ")
+                except Exception:
+                    pass
+                print(f"[AI ERR] {model} p{pi}: HTTP {e.code} {detail}")
+                if e.code == 400 and pi == 0 and len(try_payloads) > 1:
+                    continue
+                errs.append(f"{model}:{e.code}")
+                break
+            except Exception as e:
+                print(f"[AI ERR] {model} p{pi}: {type(e).__name__}: {e}")
+                errs.append(f"{model}:{type(e).__name__}")
+                break
+    return "رقمي فقط", "تعذر AI: " + " | ".join(errs[:3])
 
 
 # ==============================================================================
