@@ -1,4 +1,6 @@
 """Elliott-style wave screener (Streamlit). Simplified, rule-based counting."""
+import json
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -200,7 +202,51 @@ YAHOO = {"SPX": "^GSPC", "NDX": "^NDX"}
 TV_CODES = {"SPX": "SP:SPX", "NDX": "NASDAQ:NDX"}
 
 
-def card(row, interval):
+def lines_chart(df, r):
+    """HTML chart (TradingView Lightweight Charts) with entry, stop and target."""
+    view = df.tail(150)
+    start = len(df) - len(view)
+    times = [int(t.timestamp()) for t in view.index]
+    candles = [{"time": t, "open": float(o), "high": float(h),
+                "low": float(lo), "close": float(c)}
+               for t, o, h, lo, c in zip(times, view["Open"], view["High"],
+                                         view["Low"], view["Close"])]
+    marks = [{"time": times[p[0] - start], "text": str(n), "color": "#facc15",
+              "shape": "circle",
+              "position": "aboveBar" if p[2] == "H" else "belowBar"}
+             for n, p in enumerate(r["used"]) if p[0] >= start]
+    lines = [{"price": float(r[key]), "title": title, "color": color}
+             for key, title, color in [("price", "السعر", "#94a3b8"),
+                                       ("stop", "الوقف", "#ef4444"),
+                                       ("target", "الهدف", "#22c55e")]]
+    data = json.dumps({"candles": candles, "marks": marks, "lines": lines})
+    return """<div id="c" style="height:400px"></div>
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<script>
+const d = __DATA__;
+const el = document.getElementById("c");
+const chart = LightweightCharts.createChart(el, {autoSize: true,
+  layout: {background: {color: "#0f172a"}, textColor: "#e2e8f0"},
+  grid: {vertLines: {color: "#1e293b"}, horzLines: {color: "#1e293b"}}});
+// keep the stop and target visible even when far from the candles
+const levels = d.lines.map(l => l.price);
+const series = chart.addCandlestickSeries({autoscaleInfoProvider: original => {
+  const info = original();
+  if (info) {
+    info.priceRange.minValue = Math.min(info.priceRange.minValue, ...levels);
+    info.priceRange.maxValue = Math.max(info.priceRange.maxValue, ...levels);
+  }
+  return info;
+}});
+series.setData(d.candles);
+series.setMarkers(d.marks);
+d.lines.forEach(l => series.createPriceLine(
+  {price: l.price, color: l.color, lineWidth: 2, title: l.title}));
+chart.timeScale().fitContent();
+</script>""".replace("__DATA__", data)
+
+
+def card(row, interval, df, r):
     """One opportunity in its own box, with a TradingView link."""
     name = row["الشركة"]
     up = "صاعدة" in row["الاتجاه"]
@@ -224,10 +270,8 @@ def card(row, interval):
         tf = "D" if interval == "1d" else "60"
         st.link_button("📈 افتح في TradingView",
                        f"https://www.tradingview.com/chart/?symbol={code}&interval={tf}")
-        if st.toggle("اعرض الشارت هنا", key=f"tv_{name}"):
-            components.iframe(
-                "https://s.tradingview.com/widgetembed/"
-                f"?symbol={code}&interval={tf}&theme=dark", height=420)
+        if st.toggle("اعرض الشارت مع الوقف والهدف", key=f"tv_{name}"):
+            components.html(lines_chart(df, r), height=420)
 
 
 @st.cache_data(ttl=120)
@@ -303,7 +347,8 @@ def main():
     if not good:
         st.info("لا توجد شركة تطابق الفلاتر الآن.")
     for row in good:
-        card(row, interval)
+        name = row["الشركة"]
+        card(row, interval, data[name], results[name])
     if show_all:
         table = pd.DataFrame(rows).drop(columns="_dist")
         st.dataframe(table.astype(str), hide_index=True)
@@ -311,17 +356,16 @@ def main():
     sym = st.selectbox("اعرض شارت", list(results))
     r, full_df = results[sym], data[sym]
     df = full_df.tail(500)
-    start = len(full_df) - len(df)
-    shown = [p for p in r["pivots"] if p[0] >= start]
     fig = go.Figure(go.Candlestick(x=df.index, open=df["Open"], high=df["High"],
                                    low=df["Low"], close=df["Close"], name=sym))
-    fig.add_scatter(x=[full_df.index[p[0]] for p in shown],
-                    y=[p[1] for p in shown], mode="lines", name="الموجات")
-    if r["used"]:
-        fig.add_scatter(x=[full_df.index[p[0]] for p in r["used"]],
-                        y=[p[1] for p in r["used"]], mode="markers+text",
-                        text=[str(i) for i in range(len(r["used"]))],
-                        textposition="top center", name="العد")
+    if r["used"]:  # wave numbers only, no connecting line
+        fig.add_scatter(
+            x=[full_df.index[p[0]] for p in r["used"]],
+            y=[p[1] for p in r["used"]], mode="markers+text", name="العد",
+            text=[str(i) for i in range(len(r["used"]))],
+            textposition=["top center" if p[2] == "H" else "bottom center"
+                          for p in r["used"]],
+            textfont=dict(size=18), marker=dict(size=9, color="#facc15"))
     if not pd.isna(r["stop"]):
         fig.add_hline(y=r["stop"], line_color="red", annotation_text="وقف / إبطال")
         fig.add_hline(y=r["target"], line_color="green", annotation_text="هدف")
