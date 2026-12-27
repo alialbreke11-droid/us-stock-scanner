@@ -13,8 +13,9 @@ import pandas as pd
 # يعمل عبر متغير البيئة BACKTEST_STRATEGY أو معامل سطر الأوامر:
 #   exness  -> استراتيجية Exness 1H Crypto & Gold v2 (الافتراضي)
 #   unicorn -> استراتيجية CARLOS TERMINAL (Unicorn 15m/4h)
-#   swing   -> استراتيجية CARLOS SWING (SMC 4H/1D)
-#   all     -> تشغيل الاستراتيجيات الثلاث وإرسال تقرير مقارن
+#   exness_unicorn -> نموذج Unicorn (15m/4h) على عملات Exness الـ 13
+#   swing   -> استراتيجية CARLOS SWING v2 المحسّنة (SMC 4H/1D)
+#   all     -> تشغيل الاستراتيجيات الأربع وإرسال تقرير مقارن
 # ==============================================================================
 DAYS_BACK = int(os.environ.get("BACKTEST_DAYS", "365") or "365")
 STRATEGY = (
@@ -63,7 +64,7 @@ SWING_WATCHLIST = [
     "SPCX", "ADBE", "SNDX", "MRVL", "KLAC", "AEM", "ZM", "NUE", "APD",
     "QCOM", "SHOP", "ABNB", "LYFT", "SNOW", "DOCU", "CSCO", "INTC",
 ]
-SWING_SL_ATR_MULT = 0.15
+SWING_SL_ATR_MULT = 0.60
 SWING_SL_COOLDOWN_HOURS = 48
 
 BINANCE_BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
@@ -978,12 +979,15 @@ def _bt_swing_symbol(sym: str, df_4h: pd.DataFrame, df_1d: pd.DataFrame, macro_d
 
         ob_lo, ob_hi = valid_ob["low"], valid_ob["high"]
         ovl = next((f for f in reversed(fvgs) if max(ob_lo, f["low"]) <= min(ob_hi, f["high"])), None)
+        # v2: إلزامية تداخل FVG مع OB لفلترة المناطق الضعيفة
+        if ovl is None:
+            continue
         entry = (ob_lo + ob_hi) / 2.0
         atr_4h = max(smc_4h["atr_last"], cl * 0.005)
         if direction == "شراء":
             sl = ob_lo - SWING_SL_ATR_MULT * atr_4h
             risk = entry - sl
-            if risk <= 0 or (risk / entry) * 100.0 > 2.5:
+            if risk <= 0 or (risk / entry) * 100.0 > 4.5:
                 continue
             tp1 = min([v for _, v in smc_4h["sw_h"] if v > entry * 1.01] or [entry + 2.0 * risk])
             tp2 = min([v for _, v in smc_1d["sw_h"] if v > tp1] or [entry * 1.045])
@@ -991,7 +995,7 @@ def _bt_swing_symbol(sym: str, df_4h: pd.DataFrame, df_1d: pd.DataFrame, macro_d
         else:
             sl = ob_hi + SWING_SL_ATR_MULT * atr_4h
             risk = sl - entry
-            if risk <= 0 or (risk / entry) * 100.0 > 2.5:
+            if risk <= 0 or (risk / entry) * 100.0 > 4.5:
                 continue
             tp1 = max([v for _, v in smc_4h["sw_l"] if v < entry * 0.99] or [entry - 2.0 * risk])
             tp2 = max([v for _, v in smc_1d["sw_l"] if v < tp1] or [entry * 0.955])
@@ -1020,6 +1024,28 @@ def _bt_swing_symbol(sym: str, df_4h: pd.DataFrame, df_1d: pd.DataFrame, macro_d
     return trades
 
 
+def run_exness_unicorn_backtest(days: int) -> dict | None:
+    eff_days = min(days, 180)
+    print(f"[EXNESS-UNICORN] Backtesting 13 Exness symbols on 15m/4h ({eff_days}d)...")
+    all_trades = []
+    for sym, cfg in EXNESS_SYMBOLS_MAP.items():
+        df_15m = fetch_binance_history(cfg["binance"], interval="15m", days=eff_days)
+        if df_15m.empty:
+            continue
+        tr = _bt_unicorn_symbol(sym, df_15m, eff_days)
+        print(f"  [EXNESS-UNICORN] {sym} ({cfg['binance']}): {len(tr)} trades ({len(df_15m)} bars)")
+        all_trades.extend(tr)
+
+    return summarize_and_report(
+        "Exness 13 — Unicorn (15m/4h)",
+        "(نموذج CARLOS TERMINAL مطبّق على عملات Exness الـ 13 + الذهب)",
+        all_trades,
+        "exness_unicorn_backtest_results.csv",
+        "exness_unicorn_backtest_summary.json",
+        eff_days,
+    )
+
+
 def run_swing_backtest(days: int) -> dict | None:
     print(f"[SWING] Fetching SPY/QQQ/VIX macro ({days}d)...")
     macro_df = _prepare_swing_macro(days)
@@ -1036,8 +1062,8 @@ def run_swing_backtest(days: int) -> dict | None:
         all_trades.extend(tr)
 
     return summarize_and_report(
-        "CARLOS SWING (SMC 4H/1D)",
-        "(OB + FVG + P/D + ماكرو SPY/QQQ/VIX | تهدئة 48س | بدون GEX تاريخي)",
+        "CARLOS SWING v2 (SMC 4H/1D)",
+        "(OB+FVG إلزامي + وقف 0.6×ATR + حد SL 4.5% + تهدئة 48س)",
         all_trades,
         "swing_backtest_results.csv",
         "swing_backtest_summary.json",
@@ -1056,13 +1082,17 @@ def main() -> None:
         s = run_unicorn_backtest(DAYS_BACK)
         if s:
             summaries.append(s)
+    if STRATEGY in ("exness_unicorn", "all"):
+        s = run_exness_unicorn_backtest(DAYS_BACK)
+        if s:
+            summaries.append(s)
     if STRATEGY in ("swing", "all"):
         s = run_swing_backtest(DAYS_BACK)
         if s:
             summaries.append(s)
 
     if STRATEGY == "all" and len(summaries) >= 2:
-        lines = ["🏁 <b>مقارنة شاملة للاستراتيجيات الثلاث</b>", ""]
+        lines = ["🏁 <b>مقارنة شاملة للاستراتيجيات الأربع</b>", ""]
         for s in summaries:
             lines.append(
                 f"• <b>{s['strategy']}</b> ({s['days']}ي): {s['total_trades']} صفقة | نجاح <b>{s['win_rate_pct']}%</b> | "
