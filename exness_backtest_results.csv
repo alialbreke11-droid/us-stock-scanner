@@ -1,4 +1,4 @@
-﻿exness_symbol,direction,open_time,close_time,entry,stop_loss,target_1,target_2,rr_ratio,score_10,tp1_hit,status,r_multiple
+﻿symbol,direction,open_time,close_time,entry,stop_loss,target_1,target_2,rr_ratio,score,tp1_hit,status,r_multiple
 BTCUSDm,شراء,2025-12-31 15:00,2025-12-31 16:00,87953.97,87549.30677,88560.96485,89370.29132,3.5,7,False,وقف خسارة ❌,-1.0
 BTCUSDm,شراء,2026-01-12 00:00,2026-01-13 15:00,90788.735,90106.76175,91811.69488,93175.64139,3.5,7,True,هدف 2 ✅,2.5
 BTCUSDm,شراء,2026-01-15 14:00,2026-01-15 18:00,96063.43,95408.62239,97045.64141,97924.49,2.84,7,True,إغلاق على الدخول 🟡,0.75
