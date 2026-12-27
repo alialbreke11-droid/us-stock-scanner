@@ -1,0 +1,64 @@
+{
+  "strategy": "Exness 13 — Unicorn (15m/4h)",
+  "days": 180,
+  "total_trades": 1455,
+  "wins": 474,
+  "losses": 981,
+  "win_rate_pct": 32.6,
+  "net_r": 258.67,
+  "avg_r": 0.178,
+  "profit_factor": 1.26,
+  "max_drawdown_r": -39.06,
+  "top_symbols": [
+    {
+      "symbol": "XAUUSDm",
+      "trades": 140,
+      "net_r": 48.25,
+      "wr": 34.285714285714285
+    },
+    {
+      "symbol": "BTCUSDm",
+      "trades": 143,
+      "net_r": 43.019999999999996,
+      "wr": 39.16083916083916
+    },
+    {
+      "symbol": "FILUSDm",
+      "trades": 90,
+      "net_r": 36.31,
+      "wr": 26.666666666666668
+    },
+    {
+      "symbol": "BNBUSDm",
+      "trades": 129,
+      "net_r": 33.95,
+      "wr": 36.434108527131784
+    },
+    {
+      "symbol": "XRPUSDm",
+      "trades": 111,
+      "net_r": 31.11,
+      "wr": 34.234234234234236
+    }
+  ],
+  "worst_symbols": [
+    {
+      "symbol": "DOTUSDm",
+      "trades": 85,
+      "net_r": -0.09000000000000163,
+      "wr": 31.76470588235294
+    },
+    {
+      "symbol": "ADAUSDm",
+      "trades": 102,
+      "net_r": -0.4300000000000017,
+      "wr": 30.392156862745097
+    },
+    {
+      "symbol": "HBARUSDm",
+      "trades": 106,
+      "net_r": -1.56,
+      "wr": 28.30188679245283
+    }
+  ]
+}
