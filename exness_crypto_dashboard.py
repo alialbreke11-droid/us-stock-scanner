@@ -14,7 +14,7 @@ import streamlit as st
 # كارلوس إكسنيس ⚡️ — شاشة متابعة وإحصائيات الكريبتو والذهب (1H)
 # ==============================================================================
 st.set_page_config(
-    page_title="كارلوس إكسنيس ⚡️ | EXNESS 1H",
+    page_title="كارلوس إكسنيس ⚡️ | EXNESS UNICORN 15m/4h",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -77,6 +77,13 @@ st.markdown(
         padding: 14px 16px;
         margin-bottom: 12px;
     }
+    .ex-card code {
+        background: #1e293b !important;
+        color: #f8fafc !important;
+        padding: 2px 6px !important;
+        border-radius: 6px !important;
+        font-size: 0.9em !important;
+    }
     .pill-green { background:#059669; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
     .pill-red { background:#dc2626; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
     .pill-gold { background:#d97706; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
@@ -87,7 +94,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("⚡ كارلوس إكسنيس — كريبتو وذهب (1H)")
+st.title("⚡ كارلوس إكسنيس — كريبتو وذهب (Unicorn 15m/4h)")
 
 
 def _get_gh_config() -> tuple[str, str]:
