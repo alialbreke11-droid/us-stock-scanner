@@ -1,7 +1,23 @@
-name: Exness 1Y Backtest Report
+name: Unified Strategy Backtest Report
 
 on:
   workflow_dispatch:
+    inputs:
+      strategy:
+        description: 'اختر الاستراتيجية للاختبار'
+        required: true
+        type: choice
+        default: 'all'
+        options:
+          - exness
+          - unicorn
+          - swing
+          - all
+      days:
+        description: 'عدد الأيام (ملاحظة: Unicorn 15m عبر Yahoo حد أقصى 59 يوم، و Alpaca أطول)'
+        required: true
+        type: string
+        default: '365'
 
 permissions:
   contents: write
@@ -19,10 +35,14 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install pandas numpy
+        run: pip install pandas numpy yfinance
 
-      - name: Run 1-Year Backtest & Send Telegram Report
+      - name: Run Backtest & Send Telegram Report
         env:
+          BACKTEST_STRATEGY: ${{ github.event.inputs.strategy || 'exness' }}
+          BACKTEST_DAYS: ${{ github.event.inputs.days || '365' }}
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python exness_crypto_backtest.py
@@ -31,5 +51,5 @@ jobs:
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add -f exness_backtest_results.csv exness_backtest_summary.json || true
-          git diff --staged --quiet || (git commit -m "Update 1Y Exness backtest report" && (git pull --rebase || true) && git push)
+          git add -f *_backtest_results.csv *_backtest_summary.json || true
+          git diff --staged --quiet || (git commit -m "Update unified backtest report" && (git pull --rebase || true) && git push)
