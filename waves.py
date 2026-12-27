@@ -24,9 +24,10 @@ def zigzag(high, low, pct):
     return pivots
 
 
-def count_wave(df, pct):
+def count_wave(df, pct, price=None):
     high, low = df["High"].to_numpy(), df["Low"].to_numpy()
-    price = float(df["Close"].iloc[-1])
+    if price is None:
+        price = float(df["Close"].iloc[-1])
     piv = zigzag(high, low, pct)
     out = {"direction": "غير محدد", "wave": "لا يوجد عد واضح", "price": price,
            "stop": np.nan, "target": np.nan, "rr": np.nan, "note": "",
@@ -61,7 +62,7 @@ def count_wave(df, pct):
     out["used"] = piv[-size:]
     if d * (worst - piv[-1][1]) < 0:
         out["note"] = "كسر بداية الموجة، العد ملغى"
-    elif d * (best - target) >= 0:
+    elif d * (best - target) >= 0 or d * (price - target) >= 0:
         out["note"] = "تحقق الهدف"
     elif d * (price - stop) <= 0 or target <= 0:
         out["note"] = "العد ملغى"
@@ -73,7 +74,7 @@ def count_wave(df, pct):
     return out
 
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=120)
 def load(symbol, interval):
     import yfinance as yf
     period = {"1d": "2y", "1h": "730d"}[interval]
@@ -98,10 +99,12 @@ def main():
     results, data, failed = {}, {}, []
     for sym in symbols:
         try:
-            df = load(sym, interval).iloc[:-1]  # skip a possibly unclosed candle
+            full = load(sym, interval)
+            df = full.iloc[:-1]  # count on closed candles only
             if len(df) < 60:
                 raise ValueError("no data")
-            data[sym], results[sym] = df, count_wave(df, pct)
+            now = float(full["Close"].iloc[-1])  # latest available price
+            data[sym], results[sym] = df, count_wave(df, pct, now)
         except Exception:
             failed.append(sym)
     if failed:
@@ -115,6 +118,8 @@ def main():
     table = pd.DataFrame([{
         "الشركة": s, "الاتجاه": r["direction"], "الموجة": r["wave"],
         "السعر": fmt(r["price"]), "وقف الخسارة (الإبطال)": fmt(r["stop"]),
+        "بعد السعر عن الوقف %": "—" if pd.isna(r["stop"]) else
+            f"{abs(r['price'] - r['stop']) / r['price']:.2%}",
         "الهدف": fmt(r["target"]), "العائد/المخاطرة": fmt(r["rr"]),
         "الحالة": r["note"]} for s, r in results.items()])
     st.dataframe(table, hide_index=True)
