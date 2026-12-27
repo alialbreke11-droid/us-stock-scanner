@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 
 def zigzag(high, low, pct, confirmed=None):
@@ -196,6 +197,39 @@ DEFAULT_SYMBOLS = ("SPX,NDX,SPY,QQQ,NVDA,AAPL,TSLA,MSFT,AMZN,META,GOOGL,CRWD,RDD
 YAHOO = {"SPX": "^GSPC", "NDX": "^NDX"}
 
 
+TV_CODES = {"SPX": "SP:SPX", "NDX": "NASDAQ:NDX"}
+
+
+def card(row, interval):
+    """One opportunity in its own box, with a TradingView link."""
+    name = row["الشركة"]
+    up = "صاعدة" in row["الاتجاه"]
+    side, color = ("شراء BUY 🟢", "#059669") if up else ("بيع SELL 🔴", "#dc2626")
+    badge = ("display:inline-block;padding:3px 10px;border-radius:8px;"
+             "color:white;margin-left:6px;font-size:14px;background:")
+    with st.container(border=True):
+        st.markdown(
+            f"""<div dir="rtl" style="text-align:right;line-height:2">
+<h3 style="margin:0">{name}</h3>
+<span style="{badge}{color}">{side}</span>
+<span style="{badge}#475569">{row["الموجة"]}</span>
+<span style="{badge}#d97706">{row["الحالة"]}</span><br>
+<b>السعر الحالي:</b> {row["السعر"]}<br>
+<b>وقف الخسارة:</b> {row["وقف الخسارة (الإبطال)"]} (يبعد {row["بعد السعر عن الوقف %"]})<br>
+<b>الهدف:</b> {row["الهدف"]}<br>
+<b>العائد/المخاطرة:</b> {row["العائد/المخاطرة"]} | <b>الكمية:</b> {row["الكمية (سهم)"]} سهم
+</div>""",
+            unsafe_allow_html=True)
+        code = TV_CODES.get(name, name)
+        tf = "D" if interval == "1d" else "60"
+        st.link_button("📈 افتح في TradingView",
+                       f"https://www.tradingview.com/chart/?symbol={code}&interval={tf}")
+        if st.toggle("اعرض الشارت هنا", key=f"tv_{name}"):
+            components.iframe(
+                "https://s.tradingview.com/widgetembed/"
+                f"?symbol={code}&interval={tf}&theme=dark", height=420)
+
+
 @st.cache_data(ttl=120)
 def load(symbol, interval):
     import yfinance as yf
@@ -263,11 +297,16 @@ def main():
             "الهدف": fmt(r["target"]), "العائد/المخاطرة": fmt(r["rr"]),
             "الكمية (سهم)": qty if ok else "—",
             "الحالة": r["note"], "_dist": dist / r["price"]})
-    if rows:
-        table = pd.DataFrame(rows).sort_values(["مناسبة", "_dist"], ascending=[False, True])
-        st.dataframe(table.drop(columns="_dist").astype(str), hide_index=True)
-    else:
+    rows.sort(key=lambda x: (x["مناسبة"] != "✅", x["_dist"] if x["_dist"] == x["_dist"] else 9))
+    good = [x for x in rows if x["مناسبة"]]
+    st.subheader(f"الفرص المناسبة الآن: {len(good)}")
+    if not good:
         st.info("لا توجد شركة تطابق الفلاتر الآن.")
+    for row in good:
+        card(row, interval)
+    if show_all:
+        table = pd.DataFrame(rows).drop(columns="_dist")
+        st.dataframe(table.astype(str), hide_index=True)
 
     sym = st.selectbox("اعرض شارت", list(results))
     r, full_df = results[sym], data[sym]
