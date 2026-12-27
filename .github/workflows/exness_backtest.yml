@@ -7,8 +7,11 @@ on:
         description: 'اختر الاستراتيجية للاختبار'
         required: true
         type: choice
-        default: 'sp500_rsi'
+        default: 'swing_shootout'
         options:
+          - swing_shootout
+          - rsi2_sp500
+          - unicorn_1h
           - sp500_rsi
           - exness_unicorn
           - exness
@@ -16,7 +19,7 @@ on:
           - swing
           - all
       days:
-        description: 'عدد الأيام (ملاحظة: Unicorn 15m عبر Yahoo حد أقصى 59 يوم، و sp500_rsi يقيّم آخر سنتين تلقائياً)'
+        description: 'عدد الأيام (ملاحظة: unicorn_1h يختبر 365 يوم، و rsi2_sp500 آخر سنتين)'
         required: true
         type: string
         default: '365'
@@ -41,7 +44,7 @@ jobs:
 
       - name: Run Backtest & Send Telegram Report
         env:
-          BACKTEST_STRATEGY: ${{ github.event.inputs.strategy || 'sp500_rsi' }}
+          BACKTEST_STRATEGY: ${{ github.event.inputs.strategy || 'swing_shootout' }}
           BACKTEST_DAYS: ${{ github.event.inputs.days || '365' }}
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
