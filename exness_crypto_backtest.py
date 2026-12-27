@@ -1071,6 +1071,93 @@ def run_swing_backtest(days: int) -> dict | None:
     )
 
 
+# ==============================================================================
+# 4) S&P 500 Daily RSI(14)<40 Pullback (Long-Only, 0.1% Fees, No Lookahead)
+# ==============================================================================
+def run_sp500_rsi_backtest() -> dict | None:
+    import sp500_rsi_pullback_backtest as sp
+
+    end_dt = datetime.utcnow()
+    start_dt = end_dt - timedelta(days=int(sp.LOOKBACK_YEARS_DATA * 365))
+    start_str, end_str = start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
+
+    print(f"[SP500-RSI] Downloading liquid S&P 500 data ({start_str} -> {end_str})...")
+    tickers = sp.get_liquid_sp500_tickers(top_n=80)
+    data_map = sp.download_adjusted_data(tickers, start_str, end_str)
+    if "SPY" not in data_map or len(data_map) < 10:
+        msg = "📊 <b>S&P 500 Daily RSI<40</b>\nتعذّر تحميل بيانات كافية من Yahoo Finance."
+        print(msg)
+        send_telegram(msg)
+        return None
+
+    vol_rank = sorted(
+        [(s, float(d["DollarVol"].tail(252).mean())) for s, d in data_map.items() if s != "SPY"],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    selected = {"SPY": data_map["SPY"]}
+    for s, _ in vol_rank[:50]:
+        selected[s] = data_map[s]
+
+    spy_idx = selected["SPY"].index
+    eval_end = spy_idx[-1]
+    eval_start = eval_end - pd.Timedelta(days=730)
+    if eval_start < spy_idx[sp.SMA_SLOW + 5]:
+        eval_start = spy_idx[sp.SMA_SLOW + 5]
+
+    eq_df, trades_df = sp.run_portfolio_backtest(selected, eval_start, eval_end)
+    trades_df.to_csv("sp500_rsi_backtest_results.csv", index=False, encoding="utf-8-sig")
+
+    tot_m = sp.calc_metrics(eq_df["equity"], trades_df)
+    tot_spy = sp.spy_bh_metrics(selected["SPY"], eq_df.index[0], eq_df.index[-1])
+
+    mid_idx = eq_df.index[max(1, len(eq_df) // 2)]
+    y2_eq = eq_df.loc[eq_df.index <= mid_idx, "equity"]
+    y1_eq = eq_df.loc[eq_df.index >= mid_idx, "equity"]
+    y2_tr = trades_df.loc[trades_df["exit_date"] <= mid_idx] if not trades_df.empty else trades_df
+    y1_tr = trades_df.loc[trades_df["exit_date"] >= mid_idx] if not trades_df.empty else trades_df
+
+    y2_m, y2_spy = sp.calc_metrics(y2_eq, y2_tr), sp.spy_bh_metrics(selected["SPY"], y2_eq.index[0], y2_eq.index[-1])
+    y1_m, y1_spy = sp.calc_metrics(y1_eq, y1_tr), sp.spy_bh_metrics(selected["SPY"], y1_eq.index[0], y1_eq.index[-1])
+
+    summary = {
+        "strategy": "S&P 500 Daily RSI<40",
+        "days": int((eq_df.index[-1] - eq_df.index[0]).days),
+        "total_trades": tot_m["trades"],
+        "win_rate_pct": round(tot_m["win_rate_pct"], 1),
+        "return_pct": round(tot_m["return_pct"], 2),
+        "max_dd_pct": round(tot_m["max_dd_pct"], 2),
+        "avg_r": round(tot_m["avg_r"], 3),
+        "spy_return_pct": round(tot_spy["return_pct"], 2),
+        "spy_max_dd_pct": round(tot_spy["max_dd_pct"], 2),
+        "y2": {**{k: round(v, 2) if isinstance(v, float) else v for k, v in y2_m.items()}, "spy_ret": round(y2_spy["return_pct"], 2)},
+        "y1": {**{k: round(v, 2) if isinstance(v, float) else v for k, v in y1_m.items()}, "spy_ret": round(y1_spy["return_pct"], 2)},
+    }
+    with open("sp500_rsi_backtest_summary.json", "w", encoding="utf-8") as f:
+        json.dump(summary, f, ensure_ascii=False, indent=2)
+
+    lines = [
+        "📊 <b>اختبار S&P 500 اليومي (RSI<40 | شراء فقط | رسوم 0.1%)</b>",
+        f"أعلى 50 سهماً سيولةً | الفترة: {eq_df.index[0].date()} ← {eq_df.index[-1].date()}",
+        "",
+        "<b>📈 الإجمالي (آخر سنتين):</b>",
+        f"• الاستراتيجية: عائد <b>{tot_m['return_pct']:+.2f}%</b> | تراجع <b>{tot_m['max_dd_pct']:.2f}%</b> | نجاح <b>{tot_m['win_rate_pct']:.1f}%</b> | متوسط <b>{tot_m['avg_r']:+.2f}R</b> | صفقات: <b>{tot_m['trades']}</b>",
+        f"• SPY B&H: عائد <b>{tot_spy['return_pct']:+.2f}%</b> | تراجع <b>{tot_spy['max_dd_pct']:.2f}%</b>",
+        "",
+        f"<b>🗓 السنة السابقة ({y2_eq.index[0].date()} ← {y2_eq.index[-1].date()}):</b>",
+        f"• الاستراتيجية: <b>{y2_m['return_pct']:+.2f}%</b> | تراجع {y2_m['max_dd_pct']:.2f}% | نجاح {y2_m['win_rate_pct']:.1f}% | {y2_m['avg_r']:+.2f}R | {y2_m['trades']} صفقة",
+        f"• SPY B&H: <b>{y2_spy['return_pct']:+.2f}%</b> | تراجع {y2_spy['max_dd_pct']:.2f}%",
+        "",
+        f"<b>🗓 السنة الأخيرة ({y1_eq.index[0].date()} ← {y1_eq.index[-1].date()}):</b>",
+        f"• الاستراتيجية: <b>{y1_m['return_pct']:+.2f}%</b> | تراجع {y1_m['max_dd_pct']:.2f}% | نجاح {y1_m['win_rate_pct']:.1f}% | {y1_m['avg_r']:+.2f}R | {y1_m['trades']} صفقة",
+        f"• SPY B&H: <b>{y1_spy['return_pct']:+.2f}%</b> | تراجع {y1_spy['max_dd_pct']:.2f}%",
+    ]
+    msg = "\n".join(lines)
+    print(msg)
+    send_telegram(msg)
+    return summary
+
+
 def main() -> None:
     print(f"=== Unified Backtest Engine | strategy={STRATEGY} | days={DAYS_BACK} ===")
     summaries = []
@@ -1090,6 +1177,8 @@ def main() -> None:
         s = run_swing_backtest(DAYS_BACK)
         if s:
             summaries.append(s)
+    if STRATEGY == "sp500_rsi":
+        run_sp500_rsi_backtest()
 
     if STRATEGY == "all" and len(summaries) >= 2:
         lines = ["🏁 <b>مقارنة شاملة للاستراتيجيات الأربع</b>", ""]
