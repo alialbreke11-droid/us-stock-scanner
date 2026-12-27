@@ -1,0 +1,63 @@
+{
+  "days": 365,
+  "total_trades": 1959,
+  "wins": 826,
+  "losses": 1133,
+  "win_rate_pct": 42.2,
+  "net_r": 106.59,
+  "avg_r": 0.054,
+  "profit_factor": 1.09,
+  "max_drawdown_r": -101.9,
+  "top_symbols": [
+    {
+      "symbol": "BTCUSDm",
+      "trades": 141,
+      "net_r": 23.540000000000003,
+      "wr": 48.93617021276596
+    },
+    {
+      "symbol": "HBARUSDm",
+      "trades": 132,
+      "net_r": 19.98,
+      "wr": 45.45454545454545
+    },
+    {
+      "symbol": "FILUSDm",
+      "trades": 165,
+      "net_r": 18.55,
+      "wr": 42.42424242424242
+    },
+    {
+      "symbol": "XRPUSDm",
+      "trades": 163,
+      "net_r": 15.730000000000002,
+      "wr": 44.171779141104295
+    },
+    {
+      "symbol": "XAUUSDm",
+      "trades": 147,
+      "net_r": 10.690000000000001,
+      "wr": 44.21768707482993
+    }
+  ],
+  "worst_symbols": [
+    {
+      "symbol": "UNIUSDm",
+      "trades": 144,
+      "net_r": 0.6800000000000024,
+      "wr": 40.27777777777778
+    },
+    {
+      "symbol": "BNBUSDm",
+      "trades": 148,
+      "net_r": -3.1999999999999966,
+      "wr": 37.83783783783784
+    },
+    {
+      "symbol": "SOLUSDm",
+      "trades": 163,
+      "net_r": -6.099999999999998,
+      "wr": 38.036809815950924
+    }
+  ]
+}
