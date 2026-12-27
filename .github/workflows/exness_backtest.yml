@@ -7,14 +7,15 @@ on:
         description: 'اختر الاستراتيجية للاختبار'
         required: true
         type: choice
-        default: 'all'
+        default: 'exness_unicorn'
         options:
           - exness
           - unicorn
+          - exness_unicorn
           - swing
           - all
       days:
-        description: 'عدد الأيام (ملاحظة: Unicorn 15m عبر Yahoo حد أقصى 59 يوم، و Alpaca أطول)'
+        description: 'عدد الأيام (ملاحظة: Unicorn 15m عبر Yahoo حد أقصى 59 يوم، و Binance/Alpaca حتى 180 يوم)'
         required: true
         type: string
         default: '365'
@@ -39,7 +40,7 @@ jobs:
 
       - name: Run Backtest & Send Telegram Report
         env:
-          BACKTEST_STRATEGY: ${{ github.event.inputs.strategy || 'exness' }}
+          BACKTEST_STRATEGY: ${{ github.event.inputs.strategy || 'exness_unicorn' }}
           BACKTEST_DAYS: ${{ github.event.inputs.days || '365' }}
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
