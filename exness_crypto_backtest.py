@@ -31,9 +31,9 @@ SYMBOLS_MAP = {
     "XAUUSDm": {"binance": "PAXGUSDT", "is_gold": True, "spread_buf_pct": 0.04},
 }
 
-MIN_SCORE = 6
+MIN_SCORE = 7
 MIN_RR_TP2 = 1.8
-SL_COOLDOWN_HOURS = 6
+SL_COOLDOWN_HOURS = 12
 PENDING_EXPIRE_HOURS = 18
 DAILY_LOSS_CAP_R = -2.0
 BINANCE_BASES = ["https://data-api.binance.vision", "https://api.binance.com"]
@@ -265,6 +265,14 @@ def backtest_symbol(exness_sym: str, df_1h_raw: pd.DataFrame, btc_gate_map: pd.S
         else:
             continue
 
+        # إلزامية توافق الاتجاه اليومي (1D) مع 4H
+        if not np.isfinite(c1ds[i]) or not np.isfinite(e1d_20[i]):
+            continue
+        if direction == "شراء" and c1ds[i] <= e1d_20[i]:
+            continue
+        if direction == "بيع" and c1ds[i] >= e1d_20[i]:
+            continue
+
         # بوابة BTC
         if not is_gold and exness_sym != "BTCUSDm":
             if direction == "شراء" and btc_st[i] == "bear":
@@ -304,6 +312,10 @@ def backtest_symbol(exness_sym: str, df_1h_raw: pd.DataFrame, btc_gate_map: pd.S
             has_sweep = bool((lows[i - 4:i + 1] < prev_lo).any() and cl > prev_lo)
         else:
             has_sweep = bool((highs[i - 4:i + 1] > prev_hi).any() and cl < prev_hi)
+
+        # إلزامية وجود FVG أو Sweep على الأقل (لا دخول على EMA فقط)
+        if not (fvg or has_sweep):
+            continue
 
         spread_buf = cl * (spread_buf_pct / 100.0)
         if direction == "شراء":
@@ -447,7 +459,7 @@ def main() -> None:
 
     lines = [
         f"📊 <b>نتائج الاختبار التاريخي (آخر {DAYS_BACK} يوم)</b>",
-        f"استراتيجية <b>Exness 1H Crypto & Gold</b> (بدون AI / Futures)",
+        f"استراتيجية <b>Exness 1H v2 المحسّنة</b> (1D إلزامي + FVG/Sweep + 7/10 + تهدئة 12س)",
         f"",
         f"• إجمالي الصفقات المغلقة: <b>{tot}</b> ({wins} رابحة / {losses} خاسرة)",
         f"• نسبة النجاح (Win Rate): <b>{wr:.1f}%</b>",
