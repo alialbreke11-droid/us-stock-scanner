@@ -1,63 +1,63 @@
 {
   "days": 365,
-  "total_trades": 1959,
-  "wins": 826,
-  "losses": 1133,
-  "win_rate_pct": 42.2,
-  "net_r": 106.59,
-  "avg_r": 0.054,
-  "profit_factor": 1.09,
-  "max_drawdown_r": -101.9,
+  "total_trades": 681,
+  "wins": 295,
+  "losses": 386,
+  "win_rate_pct": 43.3,
+  "net_r": 80.61,
+  "avg_r": 0.118,
+  "profit_factor": 1.21,
+  "max_drawdown_r": -49.48,
   "top_symbols": [
     {
-      "symbol": "BTCUSDm",
-      "trades": 141,
-      "net_r": 23.540000000000003,
-      "wr": 48.93617021276596
+      "symbol": "ADAUSDm",
+      "trades": 53,
+      "net_r": 27.29,
+      "wr": 62.264150943396224
     },
     {
       "symbol": "HBARUSDm",
-      "trades": 132,
-      "net_r": 19.98,
-      "wr": 45.45454545454545
+      "trades": 58,
+      "net_r": 16.51,
+      "wr": 48.275862068965516
     },
     {
-      "symbol": "FILUSDm",
-      "trades": 165,
-      "net_r": 18.55,
-      "wr": 42.42424242424242
+      "symbol": "DOTUSDm",
+      "trades": 45,
+      "net_r": 12.690000000000001,
+      "wr": 48.888888888888886
     },
     {
-      "symbol": "XRPUSDm",
-      "trades": 163,
-      "net_r": 15.730000000000002,
-      "wr": 44.171779141104295
+      "symbol": "SOLUSDm",
+      "trades": 56,
+      "net_r": 10.71,
+      "wr": 46.42857142857143
     },
     {
-      "symbol": "XAUUSDm",
-      "trades": 147,
-      "net_r": 10.690000000000001,
-      "wr": 44.21768707482993
+      "symbol": "ETHUSDm",
+      "trades": 49,
+      "net_r": 6.550000000000001,
+      "wr": 44.89795918367347
     }
   ],
   "worst_symbols": [
     {
-      "symbol": "UNIUSDm",
-      "trades": 144,
-      "net_r": 0.6800000000000024,
-      "wr": 40.27777777777778
+      "symbol": "DOGEUSDm",
+      "trades": 47,
+      "net_r": -1.1099999999999994,
+      "wr": 36.17021276595745
     },
     {
-      "symbol": "BNBUSDm",
-      "trades": 148,
-      "net_r": -3.1999999999999966,
-      "wr": 37.83783783783784
+      "symbol": "BTCUSDm",
+      "trades": 59,
+      "net_r": -2.0899999999999994,
+      "wr": 37.28813559322034
     },
     {
-      "symbol": "SOLUSDm",
-      "trades": 163,
-      "net_r": -6.099999999999998,
-      "wr": 38.036809815950924
+      "symbol": "XAUUSDm",
+      "trades": 60,
+      "net_r": -8.19,
+      "wr": 33.33333333333333
     }
   ]
 }
