@@ -1544,6 +1544,259 @@ def run_sp500_rsi_backtest() -> dict | None:
     return summary
 
 
+# ==============================================================================
+# 5) Classic S&P 500 RSI(2) < 10 Mean Reversion (Long-Only, 0.1% Fees, No Lookahead)
+# ==============================================================================
+def run_rsi2_sp500_backtest() -> dict | None:
+    end_dt = datetime.utcnow()
+    start_dt = end_dt - timedelta(days=int(LOOKBACK_YEARS_DATA * 365))
+    start_str, end_str = start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
+
+    print(f"[RSI2-SP500] Downloading liquid S&P 500 data ({start_str} -> {end_str})...")
+    tickers = get_liquid_sp500_tickers(top_n=80)
+    data_map = download_adjusted_data(tickers, start_str, end_str)
+    if "SPY" not in data_map or len(data_map) < 10:
+        msg = "📊 <b>S&amp;P 500 RSI(2) تحت 10</b>\nتعذّر تحميل بيانات كافية من Yahoo Finance."
+        print(msg)
+        send_telegram(msg)
+        return None
+
+    vol_rank = sorted(
+        [(s, float(d["DollarVol"].tail(252).mean())) for s, d in data_map.items() if s != "SPY"],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    selected = {"SPY": data_map["SPY"]}
+    for s, _ in vol_rank[:50]:
+        selected[s] = data_map[s]
+
+    spy_idx = selected["SPY"].index
+    eval_end = spy_idx[-1]
+    eval_start = eval_end - pd.Timedelta(days=730)
+    if eval_start < spy_idx[SMA_SLOW + 5]:
+        eval_start = spy_idx[SMA_SLOW + 5]
+    cal = selected["SPY"].loc[(selected["SPY"].index >= eval_start) & (selected["SPY"].index <= eval_end)].index
+
+    # تجهيز مؤشرات RSI(2), SMA5, SMA200 لكل سهم (بدون تسرب مستقبلي)
+    prepared = {}
+    for sym, df in selected.items():
+        if sym == "SPY":
+            continue
+        d = df.copy()
+        d["SMA5"] = d["Close"].rolling(5).mean()
+        d["SMA200"] = d["Close"].rolling(200).mean()
+        d["RSI2"] = compute_rsi_wilder(d["Close"], 2)
+        d["buy_sig"] = (d["Close"] > d["SMA200"]) & (d["RSI2"] < 10.0)
+        d["exit_sig"] = d["Close"] > d["SMA5"]
+        prepared[sym] = d
+
+    cash = INITIAL_CAPITAL
+    open_pos = []
+    closed_trades = []
+    equity_rows = []
+    pending_buys = []
+    pending_exits = set()
+
+    for day_idx, dt in enumerate(cal):
+        # 1) تنفيذ أوامر البيع المعلّقة من إغلاق الأمس عند افتتاح اليوم
+        still_open = []
+        for p in open_pos:
+            sym = p["symbol"]
+            sdf = prepared[sym]
+            if dt not in sdf.index:
+                still_open.append(p)
+                continue
+            row = sdf.loc[dt]
+            o_px, l_px, c_px = float(row["Open"]), float(row["Low"]), float(row["Close"])
+            p["hold_days"] += 1
+            p["last_close"] = c_px
+            cat_sl = p["entry_price"] * 0.90  # وقف طوارئ -10%
+
+            exit_px = None
+            if sym in pending_exits:
+                exit_px = o_px
+            elif l_px <= cat_sl:
+                exit_px = min(o_px, cat_sl)
+            elif p["hold_days"] >= 10:
+                exit_px = c_px
+
+            if exit_px is not None:
+                gross = p["shares"] * exit_px
+                fee = gross * FEE_PCT
+                cash += (gross - fee)
+                net_pnl = (gross - fee) - (p["shares"] * p["entry_price"] + p["buy_fee"])
+                r_mult = net_pnl / max(p["shares"] * p["entry_price"] * 0.05, 1e-9)
+                closed_trades.append({
+                    "symbol": sym, "entry_date": p["entry_date"], "exit_date": dt,
+                    "net_pnl": round(net_pnl, 2), "r_multiple": round(r_mult, 4),
+                    "hold_days": p["hold_days"],
+                })
+            else:
+                still_open.append(p)
+        open_pos = still_open
+        pending_exits = set()
+
+        # 2) تنفيذ أوامر الشراء المعلّقة من إغلاق الأمس عند افتتاح اليوم
+        if pending_buys:
+            pending_buys.sort(key=lambda x: x["rsi2"])  # أعمق تشبّع بيعي أولاً
+            open_syms = {p["symbol"] for p in open_pos}
+            open_val = sum(p["shares"] * (float(prepared[p["symbol"]].at[dt, "Open"]) if dt in prepared[p["symbol"]].index else p["last_close"]) for p in open_pos)
+            eq_est = cash + open_val
+            alloc_per_slot = eq_est / MAX_OPEN_POSITIONS
+
+            for ob in pending_buys:
+                if len(open_pos) >= MAX_OPEN_POSITIONS:
+                    break
+                sym = ob["symbol"]
+                if sym in open_syms or dt not in prepared[sym].index:
+                    continue
+                fill_open = float(prepared[sym].at[dt, "Open"])
+                if not np.isfinite(fill_open) or fill_open <= 0:
+                    continue
+                budget = min(alloc_per_slot, cash / (1.0 + FEE_PCT))
+                shares = int(budget // fill_open)
+                if shares <= 0:
+                    continue
+                cost = shares * fill_open
+                buy_fee = cost * FEE_PCT
+                cash -= (cost + buy_fee)
+                open_pos.append({
+                    "symbol": sym, "entry_date": dt, "entry_price": fill_open,
+                    "buy_fee": buy_fee, "shares": shares, "hold_days": 0, "last_close": fill_open,
+                })
+                open_syms.add(sym)
+            pending_buys = []
+
+        # 3) منحنى حقوق الملكية في نهاية اليوم
+        equity = cash + sum(p["shares"] * p["last_close"] for p in open_pos)
+        equity_rows.append({"date": dt, "equity": equity})
+
+        # 4) إشارات إغلاق اليوم t لتنفيذها عند افتتاح t+1
+        if day_idx < len(cal) - 1:
+            for p in open_pos:
+                sdf = prepared[p["symbol"]]
+                if dt in sdf.index and bool(sdf.at[dt, "exit_sig"]):
+                    pending_exits.add(p["symbol"])
+            next_b = []
+            for sym, sdf in prepared.items():
+                if dt in sdf.index and bool(sdf.at[dt, "buy_sig"]):
+                    next_b.append({"symbol": sym, "rsi2": float(sdf.at[dt, "RSI2"])})
+            pending_buys = next_b
+
+    eq_df = pd.DataFrame(equity_rows).set_index("date")
+    trades_df = pd.DataFrame(closed_trades)
+    trades_df.to_csv("rsi2_sp500_backtest_results.csv", index=False, encoding="utf-8-sig")
+
+    tot_m = calc_metrics(eq_df["equity"], trades_df)
+    tot_spy = spy_bh_metrics(selected["SPY"], eq_df.index[0], eq_df.index[-1])
+    mid_idx = eq_df.index[max(1, len(eq_df) // 2)]
+    y2_eq, y1_eq = eq_df.loc[eq_df.index <= mid_idx, "equity"], eq_df.loc[eq_df.index >= mid_idx, "equity"]
+    y2_tr = trades_df.loc[trades_df["exit_date"] <= mid_idx] if not trades_df.empty else trades_df
+    y1_tr = trades_df.loc[trades_df["exit_date"] >= mid_idx] if not trades_df.empty else trades_df
+    y2_m, y2_spy = calc_metrics(y2_eq, y2_tr), spy_bh_metrics(selected["SPY"], y2_eq.index[0], y2_eq.index[-1])
+    y1_m, y1_spy = calc_metrics(y1_eq, y1_tr), spy_bh_metrics(selected["SPY"], y1_eq.index[0], y1_eq.index[-1])
+
+    lines = [
+        "📊 <b>اختبار S&amp;P 500 — RSI(2) تحت 10 (شراء فقط | رسوم 0.1%)</b>",
+        f"دخول: فوق SMA200 + RSI(2) تحت 10 | خروج: فوق SMA5 أو 10 أيام | الفترة: {eq_df.index[0].date()} ← {eq_df.index[-1].date()}",
+        "",
+        "<b>📈 الإجمالي (آخر سنتين):</b>",
+        f"• الاستراتيجية: عائد <b>{tot_m['return_pct']:+.2f}%</b> | تراجع <b>{tot_m['max_dd_pct']:.2f}%</b> | نجاح <b>{tot_m['win_rate_pct']:.1f}%</b> | صفقات: <b>{tot_m['trades']}</b>",
+        f"• SPY B&amp;H: عائد <b>{tot_spy['return_pct']:+.2f}%</b> | تراجع <b>{tot_spy['max_dd_pct']:.2f}%</b>",
+        "",
+        f"<b>🗓 السنة السابقة:</b> استراتيجية <b>{y2_m['return_pct']:+.2f}%</b> (تراجع {y2_m['max_dd_pct']:.2f}% | نجاح {y2_m['win_rate_pct']:.1f}%) مقابل SPY <b>{y2_spy['return_pct']:+.2f}%</b>",
+        f"<b>🗓 السنة الأخيرة:</b> استراتيجية <b>{y1_m['return_pct']:+.2f}%</b> (تراجع {y1_m['max_dd_pct']:.2f}% | نجاح {y1_m['win_rate_pct']:.1f}%) مقابل SPY <b>{y1_spy['return_pct']:+.2f}%</b>",
+    ]
+    msg = "\n".join(lines)
+    print(msg)
+    send_telegram(msg)
+    return {"strategy": "S&P 500 RSI(2) تحت 10", "days": int((eq_df.index[-1] - eq_df.index[0]).days), **tot_m, "spy_ret": tot_spy["return_pct"]}
+
+
+# ==============================================================================
+# 6) Unicorn Swing (1H / 1D HTF) on US Equities (CARLOS SWING Watchlist)
+# ==============================================================================
+def _bt_unicorn_1h_symbol(sym: str, df_1h: pd.DataFrame, days: int) -> list[dict]:
+    if df_1h.empty or len(df_1h) < 160:
+        return []
+    htf_1d = df_1h.resample("1d").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
+    idxs = df_1h.index
+    highs, lows = df_1h["High"].to_numpy(), df_1h["Low"].to_numpy()
+    cutoff_dt = idxs[-1] - timedelta(days=days)
+
+    trades, open_trade, seen_zones = [], None, set()
+    last_sl_time = {"شراء": None, "بيع": None}
+
+    for i in range(120, len(df_1h)):
+        ts, hi, lo = idxs[i], float(highs[i]), float(lows[i])
+        if open_trade is not None:
+            d, en, sl, t1, risk = open_trade["direction"], open_trade["entry"], open_trade["stop_loss"], open_trade["target_1"], open_trade["risk"]
+            if open_trade["status"] == "pending":
+                if (ts - open_trade["open_ts"]).total_seconds() >= 7 * 86400:
+                    open_trade = None
+                elif (d == "شراء" and lo <= en) or (d == "بيع" and hi >= en):
+                    open_trade["status"] = "active"
+            if open_trade is not None and open_trade["status"] == "active":
+                hit_sl = (d == "شراء" and lo <= sl) or (d == "بيع" and hi >= sl)
+                hit_t1 = (d == "شراء" and hi >= t1) or (d == "بيع" and lo <= t1)
+                if hit_sl:
+                    open_trade.update({"close_time": ts.strftime("%Y-%m-%d %H:%M"), "status": "وقف خسارة ❌", "r_multiple": -1.0})
+                    trades.append(open_trade)
+                    last_sl_time[d] = ts
+                    open_trade = None
+                elif hit_t1:
+                    r_mult = round(abs(t1 - en) / risk, 2)
+                    open_trade.update({"close_time": ts.strftime("%Y-%m-%d %H:%M"), "status": "هدف 1 ✅", "r_multiple": r_mult})
+                    trades.append(open_trade)
+                    open_trade = None
+            continue
+
+        if ts < cutoff_dt or i % 2 != 0:
+            continue
+        htf_sub = htf_1d[htf_1d.index < ts]
+        work = df_1h.iloc[i - 120:i + 1]
+        for d in ("شراء", "بيع"):
+            lsl = last_sl_time[d]
+            if lsl is not None and (ts - lsl).total_seconds() < 48 * 3600:
+                continue
+            r = _detect_unicorn_window(work, htf_sub, d)
+            if r and r["score"] >= UNICORN_MIN_SCORE:
+                zkey = f"{sym}|{d}|{r['oz']}"
+                if zkey in seen_zones:
+                    continue
+                seen_zones.add(zkey)
+                open_trade = {
+                    "symbol": sym, "direction": d, "open_time": ts.strftime("%Y-%m-%d %H:%M"),
+                    "open_ts": ts, "close_time": "", "entry": round(r["entry"], 4), "stop_loss": round(r["sl"], 4),
+                    "target_1": round(r["t1"], 4), "target_2": round(r["t2"], 4), "risk": r["risk"],
+                    "rr_ratio": round(abs(r["t1"] - r["entry"]) / r["risk"], 2), "score": r["score"],
+                    "status": "active" if r["in_zone"] else "pending", "r_multiple": 0.0,
+                }
+                break
+    return trades
+
+
+def run_unicorn_1h_swing_backtest(days: int = 365) -> dict | None:
+    print(f"[UNICORN-1H] Backtesting {len(SWING_WATCHLIST)} US equities on 1H/1D ({days}d)...")
+    all_trades = []
+    for sym in SWING_WATCHLIST:
+        df_1h = fetch_yf_history(sym, interval="1h", days=days)
+        if df_1h.empty:
+            continue
+        tr = _bt_unicorn_1h_symbol(sym, df_1h, days)
+        print(f"  [UNICORN-1H] {sym}: {len(tr)} trades")
+        all_trades.extend(tr)
+
+    return summarize_and_report(
+        "Unicorn Swing (1H/1D)",
+        "(نفس نموذج Unicorn الفائز على فريم سوينج للأسهم | تهدئة 48س)",
+        all_trades,
+        "unicorn_1h_backtest_results.csv",
+        "unicorn_1h_backtest_summary.json",
+        days,
+    )
+
+
 def main() -> None:
     print(f"=== Unified Backtest Engine | strategy={STRATEGY} | days={DAYS_BACK} ===")
     summaries = []
@@ -1565,6 +1818,10 @@ def main() -> None:
             summaries.append(s)
     if STRATEGY == "sp500_rsi":
         run_sp500_rsi_backtest()
+    if STRATEGY in ("rsi2_sp500", "swing_shootout"):
+        run_rsi2_sp500_backtest()
+    if STRATEGY in ("unicorn_1h", "swing_shootout"):
+        run_unicorn_1h_swing_backtest(DAYS_BACK)
 
     if STRATEGY == "all" and len(summaries) >= 2:
         lines = ["🏁 <b>مقارنة شاملة للاستراتيجيات الأربع</b>", ""]
