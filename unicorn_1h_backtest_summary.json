@@ -1,0 +1,64 @@
+{
+  "strategy": "Unicorn Swing (1H/1D)",
+  "days": 365,
+  "total_trades": 322,
+  "wins": 86,
+  "losses": 236,
+  "win_rate_pct": 26.7,
+  "net_r": 98.72,
+  "avg_r": 0.307,
+  "profit_factor": 1.42,
+  "max_drawdown_r": -21.09,
+  "top_symbols": [
+    {
+      "symbol": "AEM",
+      "trades": 4,
+      "net_r": 56.54,
+      "wr": 25.0
+    },
+    {
+      "symbol": "ANET",
+      "trades": 7,
+      "net_r": 17.57,
+      "wr": 28.57142857142857
+    },
+    {
+      "symbol": "SPX",
+      "trades": 14,
+      "net_r": 12.879999999999999,
+      "wr": 35.714285714285715
+    },
+    {
+      "symbol": "SPY",
+      "trades": 13,
+      "net_r": 11.44,
+      "wr": 53.84615384615385
+    },
+    {
+      "symbol": "KLAC",
+      "trades": 8,
+      "net_r": 8.86,
+      "wr": 25.0
+    }
+  ],
+  "worst_symbols": [
+    {
+      "symbol": "NDX",
+      "trades": 9,
+      "net_r": -5.0,
+      "wr": 11.11111111111111
+    },
+    {
+      "symbol": "APD",
+      "trades": 7,
+      "net_r": -7.0,
+      "wr": 0.0
+    },
+    {
+      "symbol": "SPCX",
+      "trades": 7,
+      "net_r": -7.0,
+      "wr": 0.0
+    }
+  ]
+}
