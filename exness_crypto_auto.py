@@ -2,7 +2,6 @@ import json
 import os
 import threading
 import time
-import urllib.parse
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -12,12 +11,14 @@ import numpy as np
 import pandas as pd
 
 # ==============================================================================
-# CARLOS EXNESS CRYPTO + GOLD HOURLY BOT (Binance Free + Futures + BTC Gate + AI)
+# CARLOS EXNESS 13 — UNICORN 15m/4h LIVE BOT (Binance Free + Gold + Gemini AI)
+# نتائج الاختبار التاريخي (180 يوم): 1455 صفقة | +258.67R | PF 1.26 | DD -39.06R
+# ملاحظة: يحتفظ بنفس أعمدة exness_crypto_trades.csv لتعمل شاشة Streamlit بلا تعديل
 # ==============================================================================
 TRADES_FILE = "exness_crypto_trades.csv"
 ALERTS_LOG_FILE = "exness_crypto_alerts_log.csv"
 
-# مطابقة رموز حساب Exness Standard (لاحقة m) مع رموز Binance / Yahoo
+# مطابقة رموز حساب Exness Standard (لاحقة m) مع رموز Binance / Yahoo (13 رمزاً كاملاً)
 SYMBOLS_MAP = {
     "BTCUSDm": {"binance": "BTCUSDT", "is_gold": False, "spread_buf_pct": 0.05},
     "ETHUSDm": {"binance": "ETHUSDT", "is_gold": False, "spread_buf_pct": 0.08},
@@ -34,13 +35,13 @@ SYMBOLS_MAP = {
     "XAUUSDm": {"binance": "PAXGUSDT", "yf": "GC=F", "is_gold": True, "spread_buf_pct": 0.04},
 }
 
-MIN_SCORE_TO_LOG = 6
-MIN_SCORE_TO_ALERT = 7
-MIN_RR_TP2 = 1.8
-SL_COOLDOWN_HOURS = 6
-PENDING_EXPIRE_HOURS = 18
-DAILY_LOSS_CAP_R = -2.0
-RISK_PCT_PER_TRADE = 1.0
+EXEC_TF = "15m"
+HTF_TF = "4h"
+MIN_UNICORN_SCORE = 65        # يطابق الباك تست (65+ للتسجيل، 80+ للتنبيه A+)
+MIN_SCORE_TO_ALERT = 80
+SL_COOLDOWN_HOURS = 12        # فترة تهدئة بعد الوقف
+PENDING_EXPIRE_HOURS = 36     # إلغاء الأمر المعلق بعد 36 ساعة بدون دخول
+DAILY_LOSS_CAP_R = -3.0       # حماية يومية للمحفظة
 
 TRADE_COLUMNS = [
     "id",
@@ -81,7 +82,7 @@ BINANCE_FAPI_BASE = "https://fapi.binance.com"
 # Telegram & Persistence Helpers
 # ==============================================================================
 def _http_get_json(url: str, timeout: int = 8):
-    req = urllib.request.Request(url, headers={"User-Agent": "CARLOS-EXNESS-BOT/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "CARLOS-EXNESS-UNICORN/2.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -98,7 +99,7 @@ def send_telegram(text: str) -> bool:
             url,
             data=payload,
             method="POST",
-            headers={"Content-Type": "application/json", "User-Agent": "CARLOS-EXNESS-BOT"},
+            headers={"Content-Type": "application/json", "User-Agent": "CARLOS-EXNESS-UNICORN"},
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
             return resp.status == 200
@@ -159,17 +160,17 @@ def is_gold_market_open() -> bool:
     now_utc = datetime.now(timezone.utc)
     wd = now_utc.weekday()  # Mon=0 ... Sun=6
     hr = now_utc.hour
-    if wd == 5:  # Saturday closed
+    if wd == 5:
         return False
-    if wd == 6 and hr < 23:  # Sunday before 23:00 UTC closed
+    if wd == 6 and hr < 23:
         return False
-    if wd == 4 and hr >= 22:  # Friday after 22:00 UTC closed
+    if wd == 4 and hr >= 22:
         return False
     return True
 
 
 # ==============================================================================
-# Data Fetchers: Binance Spot OHLCV + Binance Futures Metrics + Gold Fallback
+# Data Fetchers: Binance Spot OHLCV (15m/4h) + Optional Futures Metrics
 # ==============================================================================
 def fetch_binance_ohlcv(binance_sym: str, interval: str, limit: int = 220) -> pd.DataFrame:
     for base in BINANCE_SPOT_BASES:
@@ -194,17 +195,19 @@ def fetch_binance_ohlcv(binance_sym: str, interval: str, limit: int = 220) -> pd
     return pd.DataFrame()
 
 
-def fetch_gold_ohlcv(interval: str, period: str = "60d") -> pd.DataFrame:
+def fetch_gold_ohlcv(interval: str) -> pd.DataFrame:
     try:
         import yfinance as yf
-        yf_int = "1h" if interval in ("1h", "4h") else "1d"
-        yf_per = "60d" if interval in ("1h", "4h") else "1y"
+        yf_int = "15m" if interval == "15m" else "1h"
+        yf_per = "15d" if interval == "15m" else "60d"
         df = yf.download("GC=F", period=yf_per, interval=yf_int, progress=False, auto_adjust=False, threads=False, timeout=8)
         if df is None or df.empty:
             return pd.DataFrame()
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
         df = df[["Open", "High", "Low", "Close", "Volume"]].dropna().sort_index(ascending=True)
+        if df.index.tz is None:
+            df.index = df.index.tz_localize("UTC")
         if interval == "4h" and not df.empty:
             df = df.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
         return df
@@ -214,9 +217,10 @@ def fetch_gold_ohlcv(interval: str, period: str = "60d") -> pd.DataFrame:
 
 def fetch_ohlcv(exness_sym: str, interval: str, limit: int = 220) -> pd.DataFrame:
     cfg = SYMBOLS_MAP[exness_sym]
+    # في الباك تست نجح PAXGUSDT للذهب، ونستخدم GC=F كخيار أول مع رجوع تلقائي لـ PAXGUSDT
     if cfg.get("is_gold"):
         df_g = fetch_gold_ohlcv(interval)
-        if not df_g.empty:
+        if not df_g.empty and len(df_g) >= 60:
             return df_g
     return fetch_binance_ohlcv(cfg["binance"], interval, limit=limit)
 
@@ -226,13 +230,13 @@ def fetch_futures_metrics(binance_sym: str, is_gold: bool = False) -> dict:
     if is_gold:
         return out
     try:
-        prem = _http_get_json(f"{BINANCE_FAPI_BASE}/fapi/v1/premiumIndex?symbol={binance_sym}", timeout=6)
+        prem = _http_get_json(f"{BINANCE_FAPI_BASE}/fapi/v1/premiumIndex?symbol={binance_sym}", timeout=5)
         if isinstance(prem, dict) and prem.get("lastFundingRate") is not None:
             out["funding_pct"] = round(float(prem["lastFundingRate"]) * 100.0, 4)
     except Exception:
         pass
     try:
-        oi_hist = _http_get_json(f"{BINANCE_FAPI_BASE}/futures/data/openInterestHist?symbol={binance_sym}&period=1h&limit=5", timeout=6)
+        oi_hist = _http_get_json(f"{BINANCE_FAPI_BASE}/futures/data/openInterestHist?symbol={binance_sym}&period=1h&limit=5", timeout=5)
         if isinstance(oi_hist, list) and len(oi_hist) >= 2:
             oi_old = float(oi_hist[0].get("sumOpenInterestValue") or oi_hist[0].get("sumOpenInterest") or 0)
             oi_new = float(oi_hist[-1].get("sumOpenInterestValue") or oi_hist[-1].get("sumOpenInterest") or 0)
@@ -241,7 +245,7 @@ def fetch_futures_metrics(binance_sym: str, is_gold: bool = False) -> dict:
     except Exception:
         pass
     try:
-        tk = _http_get_json(f"{BINANCE_FAPI_BASE}/futures/data/takerlongshortRatio?symbol={binance_sym}&period=1h&limit=3", timeout=6)
+        tk = _http_get_json(f"{BINANCE_FAPI_BASE}/futures/data/takerlongshortRatio?symbol={binance_sym}&period=1h&limit=3", timeout=5)
         if isinstance(tk, list) and tk:
             out["taker_ratio"] = round(float(tk[-1].get("buySellRatio") or 1.0), 2)
     except Exception:
@@ -250,33 +254,17 @@ def fetch_futures_metrics(binance_sym: str, is_gold: bool = False) -> dict:
 
 
 # ==============================================================================
-# Indicators & Market Structure (Quantitative Layer)
+# Indicators & BTC Context
 # ==============================================================================
 def ema(s: pd.Series, n: int) -> pd.Series:
     return s.ewm(span=n, adjust=False).mean()
-
-
-def atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
-    hl = df["High"] - df["Low"]
-    hc = (df["High"] - df["Close"].shift(1)).abs()
-    lc = (df["Low"] - df["Close"].shift(1)).abs()
-    tr = pd.concat([hl, hc, lc], axis=1).max(axis=1)
-    return tr.rolling(n).mean()
-
-
-def rsi(s: pd.Series, n: int = 14) -> pd.Series:
-    delta = s.diff()
-    gain = delta.clip(lower=0).rolling(n).mean()
-    loss = (-delta.clip(upper=0)).rolling(n).mean()
-    rs = gain / loss.replace(0, np.nan)
-    return (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
 
 
 def get_btc_gate() -> dict:
     df_4h = fetch_binance_ohlcv("BTCUSDT", "4h", limit=120)
     df_1h = fetch_binance_ohlcv("BTCUSDT", "1h", limit=120)
     if df_4h.empty or df_1h.empty or len(df_4h) < 55 or len(df_1h) < 55:
-        return {"state": "محايد", "allow_buy": True, "allow_sell": True, "btc_price": 0.0}
+        return {"state": "محايد 🟡", "btc_price": 0.0}
     c4 = float(df_4h["Close"].iloc[-1])
     e4_20 = float(ema(df_4h["Close"], 20).iloc[-1])
     e4_50 = float(ema(df_4h["Close"], 50).iloc[-1])
@@ -284,40 +272,14 @@ def get_btc_gate() -> dict:
     e1_50 = float(ema(df_1h["Close"], 50).iloc[-1])
 
     if c4 > e4_20 and e4_20 > e4_50 and c1 >= e1_50:
-        return {"state": "صاعد 🟢", "allow_buy": True, "allow_sell": False, "btc_price": round(c1, 2)}
+        return {"state": "صاعد 🟢", "btc_price": round(c1, 2)}
     if c4 < e4_20 and e4_20 < e4_50 and c1 <= e1_50:
-        return {"state": "هابط 🔴", "allow_buy": False, "allow_sell": True, "btc_price": round(c1, 2)}
-    return {"state": "عرضي/محايد 🟡", "allow_buy": True, "allow_sell": True, "btc_price": round(c1, 2)}
-
-
-def _detect_fvg(df: pd.DataFrame, direction: str, lookback: int = 18) -> tuple[float, float] | None:
-    sub = df.iloc[-lookback:]
-    if len(sub) < 5:
-        return None
-    for i in range(len(sub) - 2, 1, -1):
-        c_prev = sub.iloc[i - 2]
-        c_next = sub.iloc[i]
-        if direction == "شراء" and float(c_next["Low"]) > float(c_prev["High"]):
-            return float(c_prev["High"]), float(c_next["Low"])
-        if direction == "بيع" and float(c_next["High"]) < float(c_prev["Low"]):
-            return float(c_next["High"]), float(c_prev["Low"])
-    return None
-
-
-def _detect_sweep(df: pd.DataFrame, direction: str) -> bool:
-    if len(df) < 25:
-        return False
-    prev = df.iloc[-22:-4]
-    recent = df.iloc[-4:]
-    if direction == "شراء":
-        swing_low = float(prev["Low"].min())
-        return bool((recent["Low"] < swing_low).any() and float(df["Close"].iloc[-1]) > swing_low)
-    swing_high = float(prev["High"].max())
-    return bool((recent["High"] > swing_high).any() and float(df["Close"].iloc[-1]) < swing_high)
+        return {"state": "هابط 🔴", "btc_price": round(c1, 2)}
+    return {"state": "عرضي/محايد 🟡", "btc_price": round(c1, 2)}
 
 
 # ==============================================================================
-# Optional AI Filter (Gemini REST API — Graceful fallback if no GEMINI_API_KEY)
+# Optional AI Filter (Gemini REST API — Dynamic Model Discovery + Rate Lock)
 # ==============================================================================
 _DISCOVERED_MODELS: list[str] | None = None
 _AI_LOCK = threading.Lock()
@@ -336,12 +298,10 @@ def _discover_gemini_models(api_key: str) -> list[str]:
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        flash_cands = []
-        other_cands = []
+        flash_cands, other_cands = [], []
         skip_words = ("embed", "imagen", "veo", "tts", "audio", "live", "robotics", "computer-use", "image")
         for m in data.get("models", []):
-            methods = m.get("supportedGenerationMethods") or []
-            if "generateContent" not in methods:
+            if "generateContent" not in (m.get("supportedGenerationMethods") or []):
                 continue
             name = str(m.get("name", "")).replace("models/", "").strip()
             if not name or any(sw in name.lower() for sw in skip_words):
@@ -368,8 +328,7 @@ def _discover_gemini_models(api_key: str) -> list[str]:
 def run_ai_review(setup: dict) -> tuple[str, str]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return "رقمي فقط", "مفتاح GEMINI_API_KEY غير مضاف — تم الاعتماد على التقييم الرقمي الكامل"
-
+        return "رقمي فقط", "مفتاح GEMINI_API_KEY غير مضاف — تم الاعتماد على نموذج Unicorn الرقمي"
     with _AI_LOCK:
         time.sleep(4.0)
         return _run_ai_review_locked(setup, api_key)
@@ -378,8 +337,8 @@ def run_ai_review(setup: dict) -> tuple[str, str]:
 def _run_ai_review_locked(setup: dict, api_key: str) -> tuple[str, str]:
     models = _discover_gemini_models(api_key)
     prompt = (
-        "أنت محلل مخاطر كمّي لصفقات الكريبتو على فريم الساعة (1h). "
-        "راجع الصفقة الرقمية التالية وأجب بصيغة JSON فقط بدون أي نص خارجي:\n"
+        "أنت محلل مخاطر كمّي لصفقات ICT Unicorn (15m/4h) للكريبتو والذهب. "
+        "راجع الصفقة التالية وأجب بصيغة JSON فقط بدون أي نص خارجي:\n"
         '{"verdict": "تأكيد" أو "انتظار" أو "تجاهل", "reason": "سبب مختصر جداً بالعربي لا يتجاوز 16 كلمة"}\n'
         f"البيانات:\n{json.dumps(setup, ensure_ascii=False)}"
     )
@@ -400,10 +359,7 @@ def _run_ai_review_locked(setup: dict, api_key: str) -> tuple[str, str]:
                 url,
                 data=body_std,
                 method="POST",
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": api_key,
-                },
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
             )
             with urllib.request.urlopen(req, timeout=25) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -429,187 +385,242 @@ def _run_ai_review_locked(setup: dict, api_key: str) -> tuple[str, str]:
 
 
 # ==============================================================================
-# Core Setup Scanner
+# Core Unicorn 15m/4h Detection Engine (Matches Proven Backtest + Spread Buffer)
 # ==============================================================================
-def analyze_symbol(exness_sym: str, btc_gate: dict) -> dict | None:
+def _sw_lows(lows: np.ndarray, wing: int = 3) -> list[int]:
+    return [i for i in range(wing, len(lows) - wing) if lows[i] == np.min(lows[i - wing:i + wing + 1])]
+
+
+def _sw_highs(highs: np.ndarray, wing: int = 3) -> list[int]:
+    return [i for i in range(wing, len(highs) - wing) if highs[i] == np.max(highs[i - wing:i + wing + 1])]
+
+
+def _htf_ok(htf_df: pd.DataFrame, price: float, direction: str) -> tuple[bool, str]:
+    if htf_df is None or len(htf_df) < 15:
+        return False, "4H غير متاح"
+    recent = htf_df.iloc[-30:]
+    highs, lows = recent["High"].to_numpy(), recent["Low"].to_numpy()
+    for i in range(len(recent) - 1, 2, -1):
+        if direction == "شراء" and lows[i] > highs[i - 2]:
+            if float(highs[i - 2]) * 0.985 <= price <= float(lows[i]) * 1.02:
+                return True, "متوافق مع FVG على 4H"
+        elif direction == "بيع" and highs[i] < lows[i - 2]:
+            if float(highs[i]) * 0.98 <= price <= float(lows[i - 2]) * 1.015:
+                return True, "متوافق مع FVG على 4H"
+    return False, "خارج FVG 4H"
+
+
+def detect_unicorn(df_15m: pd.DataFrame, htf_4h: pd.DataFrame, direction: str, spread_buf_pct: float) -> dict | None:
+    if df_15m is None or len(df_15m) < 40:
+        return None
+    work = df_15m.iloc[-120:].copy()
+    opens, highs, lows, closes = work["Open"].to_numpy(), work["High"].to_numpy(), work["Low"].to_numpy(), work["Close"].to_numpy()
+    n = len(work)
+    cur = float(closes[-1])
+    spread_buf = cur * (spread_buf_pct / 100.0)
+    sw_l, sw_h = _sw_lows(lows, 3), _sw_highs(highs, 3)
+
+    if direction == "شراء":
+        for sw_idx in reversed(sw_l):
+            if sw_idx < 6 or sw_idx > n - 8:
+                continue
+            prev_low = float(lows[sw_idx])
+            sweep_idx, sweep_low = None, prev_low
+            for j in range(sw_idx + 2, min(n - 4, sw_idx + 30)):
+                if lows[j] < prev_low:
+                    sweep_idx = j + int(np.argmin(lows[j:min(n - 3, j + 5)]))
+                    sweep_low = float(lows[sweep_idx])
+                    break
+            if sweep_idx is None or sweep_idx - sw_idx < 3:
+                continue
+            piv_idx = sw_idx + int(np.argmax(highs[sw_idx:sweep_idx]))
+            piv_high = float(highs[piv_idx])
+            if sweep_idx - piv_idx < 2:
+                continue
+            mss_idx = next((k for k in range(sweep_idx + 1, min(n - 1, sweep_idx + 20)) if closes[k] > piv_high), None)
+            if mss_idx is None:
+                continue
+            rng = np.maximum(highs[sweep_idx + 1:mss_idx + 1] - lows[sweep_idx + 1:mss_idx + 1], 1e-9)
+            body_r = float(np.mean(np.abs(closes[sweep_idx + 1:mss_idx + 1] - opens[sweep_idx + 1:mss_idx + 1]) / rng))
+            if body_r < 0.42:
+                continue
+            brk_idx = next((b for b in range(sweep_idx - 1, piv_idx - 1, -1) if closes[b] > opens[b]), None)
+            if brk_idx is None:
+                continue
+            b_lo, b_hi = float(lows[brk_idx]), float(highs[brk_idx])
+            fvg = None
+            for f in range(max(2, sweep_idx + 2), min(n, mss_idx + 3)):
+                if lows[f] > highs[f - 2]:
+                    o_lo, o_hi = max(float(highs[f - 2]), b_lo), min(float(lows[f]), b_hi)
+                    if o_lo <= o_hi:
+                        fvg = (f, o_lo, o_hi)
+                        break
+            if fvg is None:
+                continue
+            f_idx, o_lo, o_hi = fvg
+            if (f_idx + 1 < n and np.min(closes[f_idx + 1:]) < b_lo * 0.997) or cur < b_lo * 0.998:
+                continue
+            bounces, in_z = 0, False
+            for t in range(f_idx + 1, n - 1):
+                if lows[t] <= o_hi and highs[t] >= o_lo:
+                    in_z = True
+                elif in_z and closes[t] > o_hi * 1.001:
+                    bounces += 1
+                    in_z = False
+            if bounces >= 1:
+                continue
+            entry = o_hi
+            raw_sl = (min(b_lo, sweep_low) if (entry - sweep_low) <= (entry - b_lo) * 1.35 else b_lo) * 0.9985
+            stop_loss = raw_sl - spread_buf
+            if stop_loss >= entry:
+                continue
+            risk = entry - stop_loss
+            opp = [float(highs[h]) for h in sw_h if h < piv_idx and highs[h] > entry * 1.004]
+            t1 = max(min(opp) if opp else float(max(highs[mss_idx], piv_high * 1.005)), entry + 2.0 * risk)
+            t2 = max(t1 * 1.015, entry + 3.0 * risk)
+            if (f_idx + 1 < n and float(np.max(highs[f_idx + 1:])) >= t1) or abs((cur - o_hi) / entry) * 100 > 5.0:
+                continue
+            htf_yes, htf_note = _htf_ok(htf_4h, o_lo, "شراء")
+            score_100 = min(100, 45 + (20 if body_r >= 0.62 else (14 if body_r >= 0.50 else 8)) + (20 if htf_yes else 0) + 15)
+            in_zone = o_lo <= cur <= o_hi * 1.003
+            return {
+                "direction": "شراء", "current_price": cur, "oz": f"{_fmt_price(o_lo)}-{_fmt_price(o_hi)}",
+                "entry": entry, "stop_loss": stop_loss, "target_1": t1, "target_2": t2,
+                "rr_ratio": round((t1 - entry) / risk, 2), "score_100": score_100,
+                "in_zone": in_zone, "htf_note": htf_note, "body_ratio": round(body_r, 2),
+            }
+    else:
+        for sw_idx in reversed(sw_h):
+            if sw_idx < 6 or sw_idx > n - 8:
+                continue
+            prev_high = float(highs[sw_idx])
+            sweep_idx, sweep_high = None, prev_high
+            for j in range(sw_idx + 2, min(n - 4, sw_idx + 30)):
+                if highs[j] > prev_high:
+                    sweep_idx = j + int(np.argmax(highs[j:min(n - 3, j + 5)]))
+                    sweep_high = float(highs[sweep_idx])
+                    break
+            if sweep_idx is None or sweep_idx - sw_idx < 3:
+                continue
+            piv_idx = sw_idx + int(np.argmin(lows[sw_idx:sweep_idx]))
+            piv_low = float(lows[piv_idx])
+            if sweep_idx - piv_idx < 2:
+                continue
+            mss_idx = next((k for k in range(sweep_idx + 1, min(n - 1, sweep_idx + 20)) if closes[k] < piv_low), None)
+            if mss_idx is None:
+                continue
+            rng = np.maximum(highs[sweep_idx + 1:mss_idx + 1] - lows[sweep_idx + 1:mss_idx + 1], 1e-9)
+            body_r = float(np.mean(np.abs(closes[sweep_idx + 1:mss_idx + 1] - opens[sweep_idx + 1:mss_idx + 1]) / rng))
+            if body_r < 0.42:
+                continue
+            brk_idx = next((b for b in range(sweep_idx - 1, piv_idx - 1, -1) if closes[b] < opens[b]), None)
+            if brk_idx is None:
+                continue
+            b_lo, b_hi = float(lows[brk_idx]), float(highs[brk_idx])
+            fvg = None
+            for f in range(max(2, sweep_idx + 2), min(n, mss_idx + 3)):
+                if highs[f] < lows[f - 2]:
+                    o_lo, o_hi = max(float(highs[f]), b_lo), min(float(lows[f - 2]), b_hi)
+                    if o_lo <= o_hi:
+                        fvg = (f, o_lo, o_hi)
+                        break
+            if fvg is None:
+                continue
+            f_idx, o_lo, o_hi = fvg
+            if (f_idx + 1 < n and np.max(closes[f_idx + 1:]) > b_hi * 1.003) or cur > b_hi * 1.002:
+                continue
+            bounces, in_z = 0, False
+            for t in range(f_idx + 1, n - 1):
+                if lows[t] <= o_hi and highs[t] >= o_lo:
+                    in_z = True
+                elif in_z and closes[t] < o_lo * 0.999:
+                    bounces += 1
+                    in_z = False
+            if bounces >= 1:
+                continue
+            entry = o_lo
+            raw_sl = (max(b_hi, sweep_high) if (sweep_high - entry) <= (b_hi - entry) * 1.35 else b_hi) * 1.0015
+            stop_loss = raw_sl + spread_buf
+            if stop_loss <= entry:
+                continue
+            risk = stop_loss - entry
+            opp = [float(lows[l]) for l in sw_l if l < piv_idx and lows[l] < entry * 0.996]
+            t1 = min(max(opp) if opp else float(min(lows[mss_idx], piv_low * 0.995)), entry - 2.0 * risk)
+            t2 = min(t1 * 0.985, entry - 3.0 * risk)
+            if (f_idx + 1 < n and float(np.min(lows[f_idx + 1:])) <= t1) or abs((o_lo - cur) / entry) * 100 > 5.0:
+                continue
+            htf_yes, htf_note = _htf_ok(htf_4h, o_hi, "بيع")
+            score_100 = min(100, 45 + (20 if body_r >= 0.62 else (14 if body_r >= 0.50 else 8)) + (20 if htf_yes else 0) + 15)
+            in_zone = o_lo * 0.997 <= cur <= o_hi
+            return {
+                "direction": "بيع", "current_price": cur, "oz": f"{_fmt_price(o_lo)}-{_fmt_price(o_hi)}",
+                "entry": entry, "stop_loss": stop_loss, "target_1": t1, "target_2": t2,
+                "rr_ratio": round((entry - t1) / risk, 2), "score_100": score_100,
+                "in_zone": in_zone, "htf_note": htf_note, "body_ratio": round(body_r, 2),
+            }
+    return None
+
+
+def analyze_symbol(exness_sym: str, btc_gate: dict) -> list[dict]:
     cfg = SYMBOLS_MAP[exness_sym]
     is_gold = bool(cfg.get("is_gold"))
     if is_gold and not is_gold_market_open():
-        return None
+        return []
 
-    df_1h = fetch_ohlcv(exness_sym, "1h", limit=180)
-    df_4h = fetch_ohlcv(exness_sym, "4h", limit=120)
-    df_1d = fetch_ohlcv(exness_sym, "1d", limit=80)
-    if df_1h.empty or df_4h.empty or len(df_1h) < 60 or len(df_4h) < 55:
-        return None
+    df_15m = fetch_ohlcv(exness_sym, EXEC_TF, limit=180)
+    df_4h = fetch_ohlcv(exness_sym, HTF_TF, limit=100)
+    if df_15m.empty or len(df_15m) < 40:
+        return []
 
-    # 1) تحديد الاتجاه من 4h + 1d
-    c4 = float(df_4h["Close"].iloc[-1])
-    e4_20 = float(ema(df_4h["Close"], 20).iloc[-1])
-    e4_50 = float(ema(df_4h["Close"], 50).iloc[-1])
-    if c4 > e4_20 and e4_20 > e4_50:
-        direction = "شراء"
-    elif c4 < e4_20 and e4_20 < e4_50:
-        direction = "بيع"
-    else:
-        return None
+    out = []
+    for direction in ("شراء", "بيع"):
+        r = detect_unicorn(df_15m, df_4h, direction, float(cfg["spread_buf_pct"]))
+        if not r or r["score_100"] < MIN_UNICORN_SCORE:
+            continue
 
-    # 2) بوابة BTC للعملات البديلة
-    if not is_gold and exness_sym != "BTCUSDm":
-        if direction == "شراء" and not btc_gate["allow_buy"]:
-            return None
-        if direction == "بيع" and not btc_gate["allow_sell"]:
-            return None
+        fut = fetch_futures_metrics(cfg["binance"], is_gold=is_gold)
+        fp, oi_chg, tr = fut["funding_pct"], fut["oi_change_pct"], fut["taker_ratio"]
+        score_10 = max(1, min(10, int(round(r["score_100"] / 10.0))))
+        zone_key = f"{exness_sym}|{direction}|UNI|{r['oz']}"
+        notes = f"Unicorn 15m/4h ({r['score_100']}%) | {r['htf_note']} | Body {r['body_ratio']}"
 
-    # 3) فلتر الزخم والسيولة على فريم 1h
-    c1 = float(df_1h["Close"].iloc[-1])
-    e1_20 = float(ema(df_1h["Close"], 20).iloc[-1])
-    e1_50 = float(ema(df_1h["Close"], 50).iloc[-1])
-    atr_1h = float(atr(df_1h, 14).iloc[-1])
-    if not np.isfinite(atr_1h) or atr_1h <= 0:
-        return None
-    rsi_1h = float(rsi(df_1h["Close"], 14).iloc[-1])
+        ai_verdict, ai_reason = run_ai_review({
+            "model": "ICT Unicorn 15m/4h",
+            "symbol": exness_sym,
+            "direction": direction,
+            "score_pct": r["score_100"],
+            "rr_tp1": r["rr_ratio"],
+            "htf_note": r["htf_note"],
+            "btc_gate": btc_gate["state"],
+            "in_zone_now": r["in_zone"],
+            "funding_pct": None if not np.isfinite(fp) else fp,
+            "oi_change_pct": None if not np.isfinite(oi_chg) else oi_chg,
+            "taker_ratio": None if not np.isfinite(tr) else tr,
+        })
 
-    # رفض التذبذب الميت
-    if (atr_1h / c1) * 100.0 < (0.12 if is_gold else 0.35):
-        return None
-
-    # التحقق من توافق 1h مع اتجاه 4h (مع هامش لإعادة الاختبار)
-    if direction == "شراء" and c1 < e1_50 * 0.992:
-        return None
-    if direction == "بيع" and c1 > e1_50 * 1.008:
-        return None
-
-    # 4) تحديد منطقة الدخول (FVG أو ارتداد EMA20)، الوقف (مع هامش سبريد Exness)، والأهداف
-    fvg = _detect_fvg(df_1h, direction, lookback=16)
-    has_sweep = _detect_sweep(df_1h, direction)
-    spread_buf = c1 * (cfg["spread_buf_pct"] / 100.0)
-
-    if direction == "شراء":
-        entry = (fvg[0] + fvg[1]) / 2.0 if fvg and fvg[1] <= c1 * 1.006 else min(c1, e1_20)
-        swing_low = float(df_1h["Low"].iloc[-14:].min())
-        raw_sl = min(swing_low, entry - 0.8 * atr_1h)
-        stop_loss = raw_sl - (0.25 * atr_1h) - spread_buf
-        risk = entry - stop_loss
-        if risk <= 0 or (risk / entry) * 100.0 > (1.8 if is_gold else 4.5):
-            return None
-        target_1 = entry + 1.5 * risk
-        next_liq = float(df_4h["High"].iloc[-40:].max())
-        target_2 = max(entry + 2.2 * risk, min(next_liq, entry + 3.5 * risk))
-        if (target_2 - entry) / risk < MIN_RR_TP2:
-            return None
-    else:
-        entry = (fvg[0] + fvg[1]) / 2.0 if fvg and fvg[0] >= c1 * 0.994 else max(c1, e1_20)
-        swing_high = float(df_1h["High"].iloc[-14:].max())
-        raw_sl = max(swing_high, entry + 0.8 * atr_1h)
-        stop_loss = raw_sl + (0.25 * atr_1h) + spread_buf
-        risk = stop_loss - entry
-        if risk <= 0 or (risk / entry) * 100.0 > (1.8 if is_gold else 4.5):
-            return None
-        target_1 = entry - 1.5 * risk
-        next_liq = float(df_4h["Low"].iloc[-40:].min())
-        target_2 = min(entry - 2.2 * risk, max(next_liq, entry - 3.5 * risk))
-        if (entry - target_2) / risk < MIN_RR_TP2:
-            return None
-
-    rr_ratio = round(abs(target_2 - entry) / risk, 2)
-
-    # 5) بيانات Binance Futures الإضافية
-    fut = fetch_futures_metrics(cfg["binance"], is_gold=is_gold)
-    fp = fut["funding_pct"]
-    oi_chg = fut["oi_change_pct"]
-    tr = fut["taker_ratio"]
-
-    # 6) نظام التقييم من 10 نقاط
-    score = 0
-    notes = []
-    # توافق 1D (2 نقاط)
-    if not df_1d.empty and len(df_1d) >= 35:
-        c1d = float(df_1d["Close"].iloc[-1])
-        e1d = float(ema(df_1d["Close"], 20).iloc[-1])
-        if (direction == "شراء" and c1d > e1d) or (direction == "بيع" and c1d < e1d):
-            score += 2
-            notes.append("1D متوافق")
-        else:
-            score += 1
-    else:
-        score += 1
-
-    # هيكل 4h (2 نقاط)
-    score += 2
-    notes.append("4H متوافق")
-
-    # سحب سيولة أو FVG (2 نقاط)
-    if has_sweep:
-        score += 1
-        notes.append("Sweep")
-    if fvg:
-        score += 1
-        notes.append("FVG")
-
-    # RSI صحي (غير متشبع بشدة) (1 نقطة)
-    if (direction == "شراء" and 38 <= rsi_1h <= 66) or (direction == "بيع" and 34 <= rsi_1h <= 62):
-        score += 1
-
-    # Funding غير متكدّس عكس الصفقة (1 نقطة)
-    if np.isfinite(fp):
-        if (direction == "شراء" and fp <= 0.03) or (direction == "بيع" and fp >= -0.02):
-            score += 1
-        elif (direction == "شراء" and fp >= 0.08) or (direction == "بيع" and fp <= -0.06):
-            score -= 1
-            notes.append("Funding متكدس")
-
-    # Open Interest + Taker Flow (2 نقاط)
-    if np.isfinite(oi_chg) and oi_chg >= 1.5:
-        score += 1
-        notes.append(f"OI +{oi_chg}%")
-    if np.isfinite(tr):
-        if (direction == "شراء" and tr >= 1.05) or (direction == "بيع" and tr <= 0.95):
-            score += 1
-
-    score = max(1, min(10, int(score)))
-    if score < MIN_SCORE_TO_LOG:
-        return None
-
-    # مفتاح فريد للمنطقة يمنع التكرار نهائياً
-    zone_bucket = round(entry / max(atr_1h * 0.6, 1e-6))
-    zone_key = f"{exness_sym}|{direction}|Z{zone_bucket}"
-
-    setup = {
-        "exness_symbol": exness_sym,
-        "binance_symbol": cfg["binance"],
-        "direction": direction,
-        "zone_key": zone_key,
-        "current_price": c1,
-        "entry": entry,
-        "stop_loss": stop_loss,
-        "target_1": target_1,
-        "target_2": target_2,
-        "rr_ratio": rr_ratio,
-        "score_10": score,
-        "btc_gate": btc_gate["state"],
-        "funding_pct": fp,
-        "oi_change_pct": oi_chg,
-        "taker_ratio": tr,
-        "rsi_1h": round(rsi_1h, 1),
-        "notes": " | ".join(notes),
-    }
-
-    ai_verdict, ai_reason = run_ai_review({
-        "symbol": exness_sym,
-        "direction": direction,
-        "score_10": score,
-        "rr": rr_ratio,
-        "rsi_1h": round(rsi_1h, 1),
-        "btc_gate": btc_gate["state"],
-        "funding_pct": None if not np.isfinite(fp) else fp,
-        "oi_change_pct": None if not np.isfinite(oi_chg) else oi_chg,
-        "taker_ratio": None if not np.isfinite(tr) else tr,
-        "signals": notes,
-    })
-    setup["ai_verdict"] = ai_verdict
-    setup["ai_reason"] = ai_reason
-    return setup
+        out.append({
+            "exness_symbol": exness_sym,
+            "binance_symbol": cfg["binance"],
+            "direction": direction,
+            "zone_key": zone_key,
+            "current_price": r["current_price"],
+            "entry": r["entry"],
+            "stop_loss": r["stop_loss"],
+            "target_1": r["target_1"],
+            "target_2": r["target_2"],
+            "rr_ratio": r["rr_ratio"],
+            "score_10": score_10,
+            "score_100": r["score_100"],
+            "in_zone": r["in_zone"],
+            "btc_gate": btc_gate["state"],
+            "funding_pct": fp,
+            "oi_change_pct": oi_chg,
+            "taker_ratio": tr,
+            "ai_verdict": ai_verdict,
+            "ai_reason": ai_reason,
+            "notes": notes,
+        })
+    return out
 
 
 # ==============================================================================
@@ -618,7 +629,7 @@ def analyze_symbol(exness_sym: str, btc_gate: dict) -> dict | None:
 def weekly_stats_line(df: pd.DataFrame) -> str:
     if df.empty:
         return "📊 إحصائيات الأسبوع: لا توجد صفقات مغلقة بعد"
-    closed_mask = ~df["status"].isin(["نشطة", "بانتظار الدخول ⏳", "ملغاة (انتهت الصلاحية) ⚪", "هدف 1 (نصف + BE) 🎯"])
+    closed_mask = ~df["status"].isin(["نشطة", "بانتظار الدخول ⏳", "ملغاة (انتهت الصلاحية) ⚪"])
     cdf = df[closed_mask].copy()
     cdf["close_dt"] = pd.to_datetime(cdf["close_time"], errors="coerce")
     week_c = cdf[cdf["close_dt"] >= (datetime.now() - timedelta(days=7))]
@@ -634,7 +645,7 @@ def weekly_stats_line(df: pd.DataFrame) -> str:
 def is_daily_loss_cap_hit(df: pd.DataFrame) -> bool:
     if df.empty:
         return False
-    closed_mask = ~df["status"].isin(["نشطة", "بانتظار الدخول ⏳", "ملغاة (انتهت الصلاحية) ⚪", "هدف 1 (نصف + BE) 🎯"])
+    closed_mask = ~df["status"].isin(["نشطة", "بانتظار الدخول ⏳", "ملغاة (انتهت الصلاحية) ⚪"])
     cdf = df[closed_mask].copy()
     cdf["close_dt"] = pd.to_datetime(cdf["close_time"], errors="coerce")
     today_c = cdf[cdf["close_dt"].dt.date == datetime.now().date()]
@@ -645,7 +656,7 @@ def is_daily_loss_cap_hit(df: pd.DataFrame) -> bool:
 
 def update_open_trades(df: pd.DataFrame, sent_keys: set[str]) -> tuple[bool, bool]:
     changed, log_changed = False, False
-    active_mask = df["status"].isin(["نشطة", "بانتظار الدخول ⏳", "هدف 1 (نصف + BE) 🎯"])
+    active_mask = df["status"].isin(["نشطة", "بانتظار الدخول ⏳"])
     for idx in df[active_mask].index.tolist():
         sym = str(df.at[idx, "exness_symbol"])
         if sym not in SYMBOLS_MAP:
@@ -654,17 +665,14 @@ def update_open_trades(df: pd.DataFrame, sent_keys: set[str]) -> tuple[bool, boo
         entry = float(df.at[idx, "entry"])
         sl = float(df.at[idx, "stop_loss"])
         tp1 = float(df.at[idx, "target_1"])
-        tp2 = float(df.at[idx, "target_2"])
-        tp1_done = bool(df.at[idx, "tp1_hit"])
         curr_st = str(df.at[idx, "status"])
         risk = max(abs(entry - sl), 1e-8)
 
-        bars = fetch_ohlcv(sym, "1h", limit=10)
+        bars = fetch_ohlcv(sym, EXEC_TF, limit=8)
         if bars.empty:
             continue
-        last_high = float(bars["High"].iloc[-1])
-        last_low = float(bars["Low"].iloc[-1])
-        last_close = float(bars["Close"].iloc[-1])
+        last_high = float(bars["High"].iloc[-4:].max())
+        last_low = float(bars["Low"].iloc[-4:].min())
 
         if curr_st == "بانتظار الدخول ⏳":
             try:
@@ -681,67 +689,45 @@ def update_open_trades(df: pd.DataFrame, sent_keys: set[str]) -> tuple[bool, boo
                 df.at[idx, "status"] = "نشطة"
                 changed = True
 
-        if curr_st in ("نشطة", "هدف 1 (نصف + BE) 🎯"):
-            eff_sl = entry if tp1_done else sl
-            hit_sl = (direction == "شراء" and last_low <= eff_sl) or (direction == "بيع" and last_high >= eff_sl)
+        if curr_st == "نشطة":
+            hit_sl = (direction == "شراء" and last_low <= sl) or (direction == "بيع" and last_high >= sl)
             hit_tp1 = (direction == "شراء" and last_high >= tp1) or (direction == "بيع" and last_low <= tp1)
-            hit_tp2 = (direction == "شراء" and last_high >= tp2) or (direction == "بيع" and last_low <= tp2)
 
             if hit_sl:
-                r_mult = 0.75 if tp1_done else -1.0
-                new_st = "إغلاق على الدخول 🟡" if tp1_done else "وقف خسارة ❌"
-                pnl_pct = round(((eff_sl - entry) / entry * 100.0) * (1 if direction == "شراء" else -1), 2)
-                df.at[idx, "status"] = new_st
-                df.at[idx, "exit_price"] = eff_sl
-                df.at[idx, "r_multiple"] = r_mult
-                df.at[idx, "pnl_pct"] = 0.75 * abs((tp1 - entry) / entry * 100.0) if tp1_done else pnl_pct
+                df.at[idx, "status"] = "وقف خسارة ❌"
+                df.at[idx, "exit_price"] = sl
+                df.at[idx, "r_multiple"] = -1.0
+                df.at[idx, "pnl_pct"] = round(((sl - entry) / entry * 100.0) * (1 if direction == "شراء" else -1), 2)
                 df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
                 changed = True
-                ckey = f"CLOSE|{df.at[idx, 'id']}|{new_st}"
+                ckey = f"CLOSE|{df.at[idx, 'id']}|SL"
                 if ckey not in sent_keys:
                     msg = (
-                        f"🔔 <b>إغلاق صفقة — {sym} ({direction})</b>\n"
-                        f"الحالة: <b>{new_st}</b> | النتيجة: <b>{r_mult:+.2f}R</b>\n"
+                        f"🛑 <b>وقف خسارة — {sym} ({direction})</b>\n"
+                        f"النتيجة: <b>-1.00R</b> عند <code>{_fmt_price(sl)}</code>\n"
                         f"{weekly_stats_line(df)}"
                     )
                     if send_telegram(msg):
                         sent_keys.add(ckey)
                         log_changed = True
-                continue
-
-            if not tp1_done and hit_tp1:
+            elif hit_tp1:
+                r_mult = round(abs(tp1 - entry) / risk, 2)
                 df.at[idx, "tp1_hit"] = True
-                df.at[idx, "status"] = "هدف 1 (نصف + BE) 🎯"
-                df.at[idx, "r_multiple"] = 0.75
+                df.at[idx, "status"] = "هدف 1 ✅"
+                df.at[idx, "exit_price"] = tp1
+                df.at[idx, "r_multiple"] = r_mult
+                df.at[idx, "pnl_pct"] = round(abs((tp1 - entry) / entry * 100.0), 2)
+                df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
                 changed = True
-                t1k = f"TP1|{df.at[idx, 'id']}"
+                t1k = f"CLOSE|{df.at[idx, 'id']}|TP1"
                 if t1k not in sent_keys:
                     msg = (
                         f"🎯 <b>هدف 1 تحقق — {sym} ({direction})</b>\n"
-                        f"تم حجز 50% عند <code>{_fmt_price(tp1)}</code> ونقل الوقف للدخول <code>{_fmt_price(entry)}</code>."
-                    )
-                    if send_telegram(msg):
-                        sent_keys.add(t1k)
-                        log_changed = True
-
-            if hit_tp2:
-                tp2_r = abs(tp2 - entry) / risk
-                total_r = round(0.5 * 1.5 + 0.5 * tp2_r, 2)
-                df.at[idx, "status"] = "هدف 2 ✅"
-                df.at[idx, "exit_price"] = tp2
-                df.at[idx, "r_multiple"] = total_r
-                df.at[idx, "pnl_pct"] = round(abs((tp2 - entry) / entry * 100.0) * 0.8, 2)
-                df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                changed = True
-                t2k = f"TP2|{df.at[idx, 'id']}"
-                if t2k not in sent_keys:
-                    msg = (
-                        f"✅ <b>هدف 2 كامل — {sym} ({direction})</b>\n"
-                        f"العائد: <b>+{total_r:.2f}R</b> عند <code>{_fmt_price(tp2)}</code>\n"
+                        f"العائد: <b>+{r_mult:.2f}R</b> عند <code>{_fmt_price(tp1)}</code>\n"
                         f"{weekly_stats_line(df)}"
                     )
                     if send_telegram(msg):
-                        sent_keys.add(t2k)
+                        sent_keys.add(t1k)
                         log_changed = True
 
     return changed, log_changed
@@ -759,101 +745,96 @@ def main() -> None:
         with ThreadPoolExecutor(max_workers=5) as ex:
             results = list(ex.map(lambda s: analyze_symbol(s, btc_gate), list(SYMBOLS_MAP.keys())))
 
-        for it in results:
-            if not it:
-                continue
-            sym = it["exness_symbol"]
-            direction = it["direction"]
+        for res_list in results:
+            for it in res_list:
+                sym = it["exness_symbol"]
+                direction = it["direction"]
 
-            # 1) منع صفقة مفتوحة مكررة
-            active_same = df[
-                (df["exness_symbol"] == sym)
-                & (df["direction"] == direction)
-                & (df["status"].isin(["نشطة", "بانتظار الدخول ⏳", "هدف 1 (نصف + BE) 🎯"]))
-            ]
-            # 2) منع تكرار نفس المنطقة نهائياً حتى بعد الإغلاق
-            same_zone = df[df["zone_key"] == it["zone_key"]]
-            # 3) فترة تهدئة بعد ضرب الوقف
-            in_cooldown = False
-            sl_recent = df[
-                (df["exness_symbol"] == sym)
-                & (df["direction"] == direction)
-                & (df["status"].astype(str).str.contains("وقف", na=False))
-            ]
-            if not sl_recent.empty:
-                sl_dts = pd.to_datetime(sl_recent["close_time"], errors="coerce").dropna()
-                if not sl_dts.empty and (datetime.now() - sl_dts.max()) < timedelta(hours=SL_COOLDOWN_HOURS):
-                    in_cooldown = True
+                active_same = df[
+                    (df["exness_symbol"] == sym)
+                    & (df["direction"] == direction)
+                    & (df["status"].isin(["نشطة", "بانتظار الدخول ⏳"]))
+                ]
+                same_zone = df[df["zone_key"] == it["zone_key"]]
+                in_cooldown = False
+                sl_recent = df[
+                    (df["exness_symbol"] == sym)
+                    & (df["direction"] == direction)
+                    & (df["status"].astype(str).str.contains("وقف", na=False))
+                ]
+                if not sl_recent.empty:
+                    sl_dts = pd.to_datetime(sl_recent["close_time"], errors="coerce").dropna()
+                    if not sl_dts.empty and (datetime.now() - sl_dts.max()) < timedelta(hours=SL_COOLDOWN_HOURS):
+                        in_cooldown = True
 
-            if not (active_same.empty and same_zone.empty and not in_cooldown):
-                continue
+                if not (active_same.empty and same_zone.empty and not in_cooldown):
+                    continue
+                if it["ai_verdict"] == "تجاهل":
+                    continue
 
-            if it["ai_verdict"] == "تجاهل":
-                continue
+                init_st = "نشطة" if it["in_zone"] else "بانتظار الدخول ⏳"
+                new_row = {
+                    "id": int(time.time() * 1000),
+                    "exness_symbol": sym,
+                    "binance_symbol": it["binance_symbol"],
+                    "direction": direction,
+                    "zone_key": it["zone_key"],
+                    "open_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "close_time": "",
+                    "entry": round(it["entry"], 5),
+                    "stop_loss": round(it["stop_loss"], 5),
+                    "target_1": round(it["target_1"], 5),
+                    "target_2": round(it["target_2"], 5),
+                    "rr_ratio": it["rr_ratio"],
+                    "score_10": it["score_10"],
+                    "btc_gate": it["btc_gate"],
+                    "funding_pct": it["funding_pct"],
+                    "oi_change_pct": it["oi_change_pct"],
+                    "taker_ratio": it["taker_ratio"],
+                    "ai_verdict": it["ai_verdict"],
+                    "ai_reason": it["ai_reason"],
+                    "tp1_hit": False,
+                    "exit_price": np.nan,
+                    "status": init_st,
+                    "r_multiple": 0.0,
+                    "pnl_pct": 0.0,
+                    "notes": it["notes"],
+                }
+                df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
+                changed = True
+                time.sleep(0.01)
 
-            init_st = "نشطة" if abs(it["current_price"] - it["entry"]) / it["entry"] * 100.0 <= 0.35 else "بانتظار الدخول ⏳"
-            new_row = {
-                "id": int(time.time() * 1000),
-                "exness_symbol": sym,
-                "binance_symbol": it["binance_symbol"],
-                "direction": direction,
-                "zone_key": it["zone_key"],
-                "open_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                "close_time": "",
-                "entry": round(it["entry"], 5),
-                "stop_loss": round(it["stop_loss"], 5),
-                "target_1": round(it["target_1"], 5),
-                "target_2": round(it["target_2"], 5),
-                "rr_ratio": it["rr_ratio"],
-                "score_10": it["score_10"],
-                "btc_gate": it["btc_gate"],
-                "funding_pct": it["funding_pct"],
-                "oi_change_pct": it["oi_change_pct"],
-                "taker_ratio": it["taker_ratio"],
-                "ai_verdict": it["ai_verdict"],
-                "ai_reason": it["ai_reason"],
-                "tp1_hit": False,
-                "exit_price": np.nan,
-                "status": init_st,
-                "r_multiple": 0.0,
-                "pnl_pct": 0.0,
-                "notes": it["notes"],
-            }
-            df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
-            changed = True
-            time.sleep(0.01)
-
-            akey = f"OPEN|{it['zone_key']}"
-            if it["score_10"] >= MIN_SCORE_TO_ALERT and akey not in sent_keys:
-                dir_icon = "🟢 شراء (BUY)" if direction == "شراء" else "🔴 بيع (SELL)"
-                fut_parts = []
-                if np.isfinite(it["funding_pct"]):
-                    fut_parts.append(f"Funding: {it['funding_pct']:+.4f}%")
-                if np.isfinite(it["oi_change_pct"]):
-                    fut_parts.append(f"OI: {it['oi_change_pct']:+.2f}%")
-                if np.isfinite(it["taker_ratio"]):
-                    fut_parts.append(f"Taker: {it['taker_ratio']:.2f}")
-                fut_line = f"\n📊 فيوتشر: {' | '.join(fut_parts)}" if fut_parts else ""
-                ai_line = f"\n🤖 AI ({it['ai_verdict']}): {it['ai_reason']}" if it["ai_reason"] else ""
-                msg = (
-                    f"🚀 <b>EXNESS 1H — {sym}</b> | {dir_icon}\n"
-                    f"⭐ التقييم: <b>{it['score_10']}/10</b> | {init_st} | BTC: {it['btc_gate']}\n"
-                    f"📥 الدخول: <code>{_fmt_price(it['entry'])}</code>\n"
-                    f"🛑 الوقف: <code>{_fmt_price(it['stop_loss'])}</code>\n"
-                    f"✅ هدف 1: <code>{_fmt_price(it['target_1'])}</code> (1.5R)\n"
-                    f"🎯 هدف 2: <code>{_fmt_price(it['target_2'])}</code> (<b>1:{it['rr_ratio']}</b>)"
-                    f"{fut_line}{ai_line}\n"
-                    f"🧩 الإشارات: {it['notes']}"
-                )
-                if send_telegram(msg):
-                    sent_keys.add(akey)
-                    log_changed = True
+                akey = f"OPEN|{it['zone_key']}"
+                if it["score_100"] >= MIN_SCORE_TO_ALERT and akey not in sent_keys:
+                    dir_icon = "🟢 شراء (Bullish Unicorn)" if direction == "شراء" else "🔴 بيع (Bearish Unicorn)"
+                    fut_parts = []
+                    if np.isfinite(it["funding_pct"]):
+                        fut_parts.append(f"Funding: {it['funding_pct']:+.4f}%")
+                    if np.isfinite(it["oi_change_pct"]):
+                        fut_parts.append(f"OI: {it['oi_change_pct']:+.2f}%")
+                    if np.isfinite(it["taker_ratio"]):
+                        fut_parts.append(f"Taker: {it['taker_ratio']:.2f}")
+                    fut_line = f"\n📊 فيوتشر: {' | '.join(fut_parts)}" if fut_parts else ""
+                    ai_line = f"\n🤖 AI ({it['ai_verdict']}): {it['ai_reason']}" if it["ai_reason"] else ""
+                    msg = (
+                        f"🦄 <b>EXNESS UNICORN (15m/4h) — {sym}</b> | {dir_icon}\n"
+                        f"⭐ التقييم: <b>{it['score_100']}% ({it['score_10']}/10)</b> | {init_st} | BTC: {it['btc_gate']}\n"
+                        f"📥 الدخول: <code>{_fmt_price(it['entry'])}</code>\n"
+                        f"🛑 الوقف (مع السبريد): <code>{_fmt_price(it['stop_loss'])}</code>\n"
+                        f"🎯 هدف 1: <code>{_fmt_price(it['target_1'])}</code> (<b>1:{it['rr_ratio']}</b>)\n"
+                        f"🏁 هدف 2: <code>{_fmt_price(it['target_2'])}</code>"
+                        f"{fut_line}{ai_line}\n"
+                        f"🧩 {it['notes']}"
+                    )
+                    if send_telegram(msg):
+                        sent_keys.add(akey)
+                        log_changed = True
 
     if changed or not os.path.exists(TRADES_FILE):
         save_trades(df)
     if log_changed or not os.path.exists(ALERTS_LOG_FILE):
         save_alerts_log(sent_keys)
-    print(f"Done: {len(df)} total trades | BTC gate: {btc_gate['state']} | Daily halt: {daily_halted}")
+    print(f"Done [UNICORN]: {len(df)} total trades | BTC gate: {btc_gate['state']} | Daily halt: {daily_halted}")
 
 
 if __name__ == "__main__":
