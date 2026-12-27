@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -89,7 +90,14 @@ def send_telegram(text: str) -> bool:
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status == 200
-    except Exception:
+    except urllib.error.HTTPError as e:
+        try:
+            print(f"[TG ERR] {e.code}: {e.read().decode('utf-8', errors='ignore')}")
+        except Exception:
+            print(f"[TG ERR] {e.code}")
+        return False
+    except Exception as e:
+        print(f"[TG ERR] {type(e).__name__}: {e}")
         return False
 
 
@@ -1075,7 +1083,7 @@ def run_swing_backtest(days: int) -> dict | None:
 # 4) S&P 500 Daily RSI(14)<40 Pullback (Long-Only, 0.1% Fees, No Lookahead)
 # ==============================================================================
 
-# --- Inline S&P 500 RSI<40 Pullback Helpers (Zero extra files needed) ---
+# --- Inline S&P 500 RSI تحت 40 Pullback Helpers (Zero extra files needed) ---
 try:
     import yfinance as yf  # noqa: E402
 except Exception:
@@ -1463,7 +1471,7 @@ def run_sp500_rsi_backtest() -> dict | None:
     tickers = get_liquid_sp500_tickers(top_n=80)
     data_map = download_adjusted_data(tickers, start_str, end_str)
     if "SPY" not in data_map or len(data_map) < 10:
-        msg = "📊 <b>S&P 500 Daily RSI<40</b>\nتعذّر تحميل بيانات كافية من Yahoo Finance."
+        msg = "📊 <b>S&amp;P 500 Daily RSI تحت 40</b>\nتعذّر تحميل بيانات كافية من Yahoo Finance."
         print(msg)
         send_telegram(msg)
         return None
@@ -1499,7 +1507,7 @@ def run_sp500_rsi_backtest() -> dict | None:
     y1_m, y1_spy = calc_metrics(y1_eq, y1_tr), spy_bh_metrics(selected["SPY"], y1_eq.index[0], y1_eq.index[-1])
 
     summary = {
-        "strategy": "S&P 500 Daily RSI<40",
+        "strategy": "S&P 500 Daily RSI تحت 40",
         "days": int((eq_df.index[-1] - eq_df.index[0]).days),
         "total_trades": tot_m["trades"],
         "win_rate_pct": round(tot_m["win_rate_pct"], 1),
@@ -1515,7 +1523,7 @@ def run_sp500_rsi_backtest() -> dict | None:
         json.dump(summary, f, ensure_ascii=False, indent=2)
 
     lines = [
-        "📊 <b>اختبار S&P 500 اليومي (RSI<40 | شراء فقط | رسوم 0.1%)</b>",
+        "📊 <b>اختبار S&amp;P 500 اليومي (RSI تحت 40 | شراء فقط | رسوم 0.1%)</b>",
         f"أعلى 50 سهماً سيولةً | الفترة: {eq_df.index[0].date()} ← {eq_df.index[-1].date()}",
         "",
         "<b>📈 الإجمالي (آخر سنتين):</b>",
