@@ -186,7 +186,7 @@ def main():
 
     view = df.iloc[-250:]
     offset = len(df) - len(view)
-x = view.index.map(str)
+    x = view.index.map(str)
     fig = go.Figure(go.Candlestick(x=x, open=view["Open"], high=view["High"],
                                    low=view["Low"], close=view["Close"], name=symbol))
     for col, name in [("ema_fast", "EMA 50"), ("ema_slow", "EMA 200")]:
