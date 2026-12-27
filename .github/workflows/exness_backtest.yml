@@ -7,15 +7,16 @@ on:
         description: 'اختر الاستراتيجية للاختبار'
         required: true
         type: choice
-        default: 'exness_unicorn'
+        default: 'sp500_rsi'
         options:
+          - sp500_rsi
+          - exness_unicorn
           - exness
           - unicorn
-          - exness_unicorn
           - swing
           - all
       days:
-        description: 'عدد الأيام (ملاحظة: Unicorn 15m عبر Yahoo حد أقصى 59 يوم، و Binance/Alpaca حتى 180 يوم)'
+        description: 'عدد الأيام (ملاحظة: Unicorn 15m عبر Yahoo حد أقصى 59 يوم، و sp500_rsi يقيّم آخر سنتين تلقائياً)'
         required: true
         type: string
         default: '365'
@@ -36,11 +37,11 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install pandas numpy yfinance
+        run: pip install pandas numpy yfinance lxml
 
       - name: Run Backtest & Send Telegram Report
         env:
-          BACKTEST_STRATEGY: ${{ github.event.inputs.strategy || 'exness_unicorn' }}
+          BACKTEST_STRATEGY: ${{ github.event.inputs.strategy || 'sp500_rsi' }}
           BACKTEST_DAYS: ${{ github.event.inputs.days || '365' }}
           ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
           ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
