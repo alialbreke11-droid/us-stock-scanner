@@ -98,7 +98,7 @@ def macd_hist(df):
 
 
 def backtest(df, pct, cost_pct=0.05, allow_short=False, filters=None,
-             use_macd=False):
+             use_macd=False, allow_long=True):
     """Replay history: each setup is judged only on candles known at that time."""
     o, high, low = (df[k].to_numpy() for k in ["Open", "High", "Low"])
     hist = macd_hist(df)
@@ -112,7 +112,7 @@ def backtest(df, pct, cost_pct=0.05, allow_short=False, filters=None,
         if pd.isna(r["stop"]):
             continue
         d = 1 if r["used"][-1][2] == "L" else -1
-        if d == -1 and not allow_short:
+        if (d == -1 and not allow_short) or (d == 1 and not allow_long):
             continue
         if use_macd and d * hist[k] <= 0:
             continue
@@ -155,7 +155,9 @@ def history_stats(data, pct, cost_pct=0.05):
     """Past hit rate and time to target, by wave, side and reward/risk."""
     rows = []
     for df in data.values():
-        rows += backtest(df, pct, cost_pct, allow_short=True)[0]
+        # each side on its own, so an open sell never blocks a buy
+        rows += backtest(df, pct, cost_pct)[0]
+        rows += backtest(df, pct, cost_pct, allow_short=True, allow_long=False)[0]
     out = {}
     if not rows:
         return out
@@ -229,6 +231,17 @@ def show_backtest(data, pct, risk, filters):
                         {"الحالة": "مع MACD: الأحدث", **stats(m.iloc[h:], risk)}]
         st.write("**تأثير MACD** (بنفس الفلاتر)")
         st.dataframe(pd.DataFrame(compare), hide_index=True)
+    sides = []
+    for label, long_on in [("شراء فقط", True), ("بيع فقط", False)]:
+        found = []
+        for df in data.values():
+            found += backtest(df, pct, cost, allow_short=not long_on,
+                              filters=filters, allow_long=long_on)[0]
+        if found:
+            sides.append({"النوع": label, **stats(pd.DataFrame(found), risk)})
+    if sides:
+        st.write("**الشراء مقابل البيع** (كل واحد لوحده)")
+        st.dataframe(pd.DataFrame(sides), hide_index=True)
     st.write("**مع الفلاتر مقابل بدونها**")
     st.dataframe(pd.DataFrame([
         {"الحالة": "مع الفلاتر", **stats(t, risk)},
