@@ -30,11 +30,11 @@ def zigzag(high, low, pct, confirmed=None):
     return pivots
 
 
-def count_wave(df, pct, price=None):
+def count_wave(df, pct, price=None, pivots=None):
     high, low = df["High"].to_numpy(), df["Low"].to_numpy()
     if price is None:
         price = float(df["Close"].iloc[-1])
-    piv = zigzag(high, low, pct)
+    piv = zigzag(high, low, pct) if pivots is None else pivots
     out = {"direction": "غير محدد", "wave": "لا يوجد عد واضح", "price": price,
            "stop": np.nan, "target": np.nan, "rr": np.nan, "note": "",
            "pivots": piv, "used": []}
@@ -103,12 +103,12 @@ def backtest(df, pct, cost_pct=0.05, allow_short=False, filters=None,
     o, high, low = (df[k].to_numpy() for k in ["Open", "High", "Low"])
     hist = macd_hist(df)
     confirmed = []
-    zigzag(high, low, pct, confirmed)
+    all_pivots = zigzag(high, low, pct, confirmed)  # computed once
     trades, free_from, still_open = [], 0, 0
-    for k in confirmed:
+    for n, k in enumerate(confirmed, 1):
         if k < free_from or k + 1 >= len(df):
             continue
-        r = count_wave(df.iloc[:k + 1], pct)
+        r = count_wave(df.iloc[:k + 1], pct, pivots=all_pivots[:n])
         if pd.isna(r["stop"]):
             continue
         d = 1 if r["used"][-1][2] == "L" else -1
@@ -135,13 +135,50 @@ def backtest(df, pct, cost_pct=0.05, allow_short=False, filters=None,
                            "الموجة": r["wave"], "النوع": "شراء" if d == 1 else "بيع",
                            "سعر الدخول": round(entry, 2),
                            "سعر الخروج": round(exit_price, 2),
-                           "R": gain / dist, "stop_frac": dist / entry})
+                           "المدة (شموع)": i - k,
+                           "R": gain / dist, "stop_frac": dist / entry,
+                           "rr": abs(target - entry) / dist})
             free_from = i
             break
         else:
             still_open += 1
             break
     return trades, still_open
+
+
+def rr_bucket(rr):
+    return "low" if rr < 1 else "mid" if rr < 2 else "high"
+
+
+@st.cache_data(ttl=900)
+def history_stats(data, pct, cost_pct=0.05):
+    """Past hit rate and time to target, by wave, side and reward/risk."""
+    rows = []
+    for df in data.values():
+        rows += backtest(df, pct, cost_pct, allow_short=True)[0]
+    out = {}
+    if not rows:
+        return out
+    t = pd.DataFrame(rows)
+    t["bucket"] = t["rr"].map(rr_bucket)
+    for key, g in t.groupby(["الموجة", "النوع", "bucket"]):
+        won = g.loc[g["R"] > 0, "المدة (شموع)"]
+        if len(g) >= 30 and len(won) >= 10:  # too few trades mean nothing
+            out[key] = (len(won) / len(g), int(round(won.quantile(0.25))),
+                        int(round(won.quantile(0.75))), len(g))
+    return out
+
+
+def history_line(history, r, interval):
+    side = "شراء" if "صاعدة" in r["direction"] else "بيع"
+    found = history.get((r["wave"], side, rr_bucket(r["rr"])))
+    if not found:
+        return "<b>التاريخ:</b> صفقات مشابهة غير كافية"
+    rate, fast, slow, count = found
+    unit = "يوم تداول" if interval == "1d" else "شمعة ساعة"
+    span = f"{fast}" if fast == slow else f"{fast} إلى {slow}"
+    return (f"<b>الاحتمال التاريخي:</b> {rate:.0%} | <b>المدة إن نجحت:</b> "
+            f"{span} {unit} <small>({count} صفقة مشابهة)</small>")
 
 
 def stats(t, risk_pct):
@@ -208,7 +245,7 @@ def show_backtest(data, pct, risk, filters):
     st.write("**حسب الشركة**")
     st.dataframe(group("الشركة"), hide_index=True)
     with st.expander("كل الصفقات"):
-        st.dataframe(t.drop(columns="stop_frac").round({"R": 2}), hide_index=True)
+        st.dataframe(t.drop(columns=["stop_frac", "rr"]).round({"R": 2}), hide_index=True)
     st.caption(f"R = مقدار المخاطرة. صفقات لم تُغلق بعد وغير محسوبة: {open_count}. "
                "العائد والتراجع تقريبيان (من الصفقات المغلقة فقط، وتداخلها مبسط). "
                "الأداء السابق لا يضمن المستقبل.")
@@ -268,7 +305,7 @@ chart.timeScale().fitContent();
 </script>""".replace("__DATA__", data)
 
 
-def card(row, interval, df, r):
+def card(row, interval, df, r, history):
     """One opportunity in its own box, with a TradingView link."""
     name = row["الشركة"]
     up = "صاعدة" in row["الاتجاه"]
@@ -285,7 +322,8 @@ def card(row, interval, df, r):
 <b>السعر الحالي:</b> {row["السعر"]}<br>
 <b>وقف الخسارة:</b> {row["وقف الخسارة (الإبطال)"]} (يبعد {row["بعد السعر عن الوقف %"]})<br>
 <b>الهدف:</b> {row["الهدف"]}<br>
-<b>العائد/المخاطرة:</b> {row["العائد/المخاطرة"]} | <b>الكمية:</b> {row["الكمية (سهم)"]} سهم
+<b>العائد/المخاطرة:</b> {row["العائد/المخاطرة"]} | <b>الكمية:</b> {row["الكمية (سهم)"]} سهم<br>
+{history_line(history, r, interval)}
 </div>""",
             unsafe_allow_html=True)
         code = TV_CODES.get(name, name)
@@ -296,7 +334,7 @@ def card(row, interval, df, r):
             components.html(lines_chart(df, r), height=420)
 
 
-@st.cache_data(ttl=120)
+@st.cache_data(ttl=900, show_spinner="جاري تحميل الأسعار...")
 def load(symbol, interval):
     import yfinance as yf
     period = {"1d": "10y", "1h": "730d"}[interval]
@@ -372,9 +410,10 @@ def main():
     st.subheader(f"الفرص المناسبة الآن: {len(good)}")
     if not good:
         st.info("لا توجد شركة تطابق الفلاتر الآن.")
+    history = history_stats(data, pct) if good else {}
     for row in good:
         name = row["الشركة"]
-        card(row, interval, data[name], results[name])
+        card(row, interval, data[name], results[name], history)
     if show_all:
         table = pd.DataFrame(rows).drop(columns="_dist")
         st.dataframe(table.astype(str), hide_index=True)
