@@ -398,9 +398,42 @@ def load(symbol, interval):
     return df.dropna()
 
 
+def show_journal():
+    """Table of the paper trades written daily by journal.py."""
+    st.subheader("سجل الصفقات التلقائي (على الورق)")
+    try:
+        t = pd.read_csv("paper_trades.csv")
+    except (FileNotFoundError, pd.errors.EmptyDataError):
+        t = pd.DataFrame()
+    if t.empty:
+        st.info("لا توجد صفقات مسجلة بعد.")
+        return
+    names = {"mylist": "قائمتي", "scanner": "الماسح"}
+    summary = []
+    for key, g in t.groupby("list"):
+        done = g[g["status"].isin(["هدف", "وقف"])]
+        summary.append({
+            "القائمة": names.get(key, key),
+            "مفتوحة": int((g["status"] == "مفتوحة").sum()),
+            "مغلقة": len(done),
+            "نسبة النجاح": f"{(done['R'] > 0).mean():.0%}" if len(done) else "—",
+            "التوقع (R)": f"{done['R'].mean():.2f}" if len(done) else "—"})
+    st.dataframe(pd.DataFrame(summary), hide_index=True)
+    view = t.drop(columns="signal_close").replace({"list": names}).rename(columns={
+        "list": "القائمة", "symbol": "الرمز", "wave": "الموجة",
+        "signal_date": "تاريخ الإشارة", "stop": "الوقف", "target": "الهدف",
+        "entry_date": "تاريخ الدخول", "entry": "الدخول",
+        "exit_date": "تاريخ الخروج", "exit": "الخروج", "status": "الحالة"})
+    st.dataframe(view.iloc[::-1], hide_index=True)
+    st.download_button("تنزيل السجل", t.to_csv(index=False).encode("utf-8-sig"),
+                       "paper_trades.csv", "text/csv")
+
+
 def main():
     st.set_page_config(page_title="ماسح الموجات", layout="wide")
     st.title("ماسح الموجات")
+    with st.expander("📒 سجل الصفقات"):
+        show_journal()
     text = st.sidebar.text_area(
         "الشركات (افصل بفاصلة)",
         DEFAULT_SYMBOLS)
