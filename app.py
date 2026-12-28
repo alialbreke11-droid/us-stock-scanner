@@ -91,9 +91,18 @@ def passes(wave, price, stop, target, max_stop, min_rr, wave3_only):
     return abs(target - price) / dist >= min_rr
 
 
-def backtest(df, pct, cost_pct=0.05, allow_short=False, filters=None):
+def macd_hist(df):
+    """MACD(12,26,9) histogram; uses only past and current closes."""
+    c = df["Close"]
+    line = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    return (line - line.ewm(span=9, adjust=False).mean()).to_numpy()
+
+
+def backtest(df, pct, cost_pct=0.05, allow_short=False, filters=None,
+             use_macd=False):
     """Replay history: each setup is judged only on candles known at that time."""
     o, high, low = (df[k].to_numpy() for k in ["Open", "High", "Low"])
+    hist = macd_hist(df)
     confirmed = []
     zigzag(high, low, pct, confirmed)
     trades, free_from, still_open = [], 0, 0
@@ -105,6 +114,8 @@ def backtest(df, pct, cost_pct=0.05, allow_short=False, filters=None):
             continue
         d = 1 if r["used"][-1][2] == "L" else -1
         if d == -1 and not allow_short:
+            continue
+        if use_macd and d * hist[k] <= 0:
             continue
         stop, target, entry = r["stop"], r["target"], o[k + 1]
         if d * (entry - stop) <= 0 or d * (target - entry) <= 0:
@@ -157,11 +168,12 @@ def show_backtest(data, pct, risk, filters):
     st.subheader("الاختبار التاريخي")
     cost = st.sidebar.number_input("تكلفة كل تنفيذ %", 0.0, 1.0, 0.05, 0.01)
     allow_short = st.sidebar.checkbox("اختبار البيع (الموجات الهابطة)", False)
-    rows, plain, open_count = [], [], 0
+    rows, plain, with_macd, open_count = [], [], [], 0
     for sym, df in data.items():
         plain += backtest(df, pct, cost, allow_short)[0]
         trades, still_open = backtest(df, pct, cost, allow_short, filters)
         rows += [{"الشركة": sym, **x} for x in trades]
+        with_macd += backtest(df, pct, cost, allow_short, filters, use_macd=True)[0]
         open_count += still_open
     if not rows:
         st.write("لا توجد صفقات مغلقة بهذه الإعدادات.")
@@ -171,6 +183,16 @@ def show_backtest(data, pct, risk, filters):
     def group(col):
         return pd.DataFrame([{col: name, **stats(g, risk)} for name, g in t.groupby(col)])
 
+    if with_macd:
+        m = pd.DataFrame(with_macd).sort_values("دخول")
+        h = len(m) // 2
+        compare = [{"الحالة": "بدون MACD", **stats(t, risk)},
+                   {"الحالة": "مع MACD", **stats(m, risk)}]
+        if h:
+            compare += [{"الحالة": "مع MACD: الأقدم", **stats(m.iloc[:h], risk)},
+                        {"الحالة": "مع MACD: الأحدث", **stats(m.iloc[h:], risk)}]
+        st.write("**تأثير MACD** (بنفس الفلاتر)")
+        st.dataframe(pd.DataFrame(compare), hide_index=True)
     st.write("**مع الفلاتر مقابل بدونها**")
     st.dataframe(pd.DataFrame([
         {"الحالة": "مع الفلاتر", **stats(t, risk)},
@@ -299,6 +321,7 @@ def main():
     max_stop = st.sidebar.slider("أقصى بعد عن الوقف %", 2.0, 30.0, 8.0, 0.5)
     min_rr = st.sidebar.slider("أقل عائد/مخاطرة", 0.0, 4.0, 1.5, 0.25)
     wave3_only = st.sidebar.checkbox("موجة 3 فقط", True)
+    use_macd = st.sidebar.checkbox("تأكيد MACD للبطاقات", False)
     show_all = st.sidebar.checkbox("اعرض كل الشركات", False)
     capital = st.sidebar.number_input("رأس المال ($)", 100.0, value=10000.0, step=500.0)
     risk = st.sidebar.slider("المخاطرة لكل صفقة %", 0.25, 3.0, 0.5, 0.25)
@@ -328,6 +351,9 @@ def main():
     for name, r in results.items():
         ok = not pd.isna(r["stop"]) and passes(
             r["wave"], r["price"], r["stop"], r["target"], *filters)
+        if ok and use_macd:
+            direction = 1 if "صاعدة" in r["direction"] else -1
+            ok = direction * macd_hist(data[name])[-1] > 0
         if not (ok or show_all):
             continue
         dist = abs(r["price"] - r["stop"])
