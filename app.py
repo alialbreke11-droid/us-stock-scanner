@@ -3,7 +3,6 @@ import json
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -240,7 +239,8 @@ def lines_chart(df, r):
     lines = [{"price": float(r[key]), "title": title, "color": color}
              for key, title, color in [("price", "السعر", "#94a3b8"),
                                        ("stop", "الوقف", "#ef4444"),
-                                       ("target", "الهدف", "#22c55e")]]
+                                       ("target", "الهدف", "#22c55e")]
+             if not pd.isna(r[key])]
     data = json.dumps({"candles": candles, "marks": marks, "lines": lines})
     return """<div id="c" style="height:400px"></div>
 <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
@@ -318,13 +318,13 @@ def main():
                             5.0 if interval == "1d" else 2.5, 0.5)
 
     st.sidebar.markdown("**فلتر المتابعة**")
-    max_stop = st.sidebar.slider("أقصى بعد عن الوقف %", 2.0, 30.0, 8.0, 0.5)
-    min_rr = st.sidebar.slider("أقل عائد/مخاطرة", 0.0, 4.0, 1.5, 0.25)
-    wave3_only = st.sidebar.checkbox("موجة 3 فقط", True)
+    max_stop = st.sidebar.slider("أقصى بعد عن الوقف %", 2.0, 30.0, 30.0, 0.5)
+    min_rr = st.sidebar.slider("أقل عائد/مخاطرة", 0.0, 4.0, 0.0, 0.25)
+    wave3_only = st.sidebar.checkbox("موجة 3 فقط", False)
     use_macd = st.sidebar.checkbox("تأكيد MACD للبطاقات", False)
     show_all = st.sidebar.checkbox("اعرض كل الشركات", False)
     capital = st.sidebar.number_input("رأس المال ($)", 100.0, value=10000.0, step=500.0)
-    risk = st.sidebar.slider("المخاطرة لكل صفقة %", 0.25, 3.0, 0.5, 0.25)
+    risk = st.sidebar.slider("المخاطرة لكل صفقة %", 0.25, 3.0, 0.25, 0.25)
     filters = (max_stop, min_rr, wave3_only)
 
     symbols = list(dict.fromkeys(s.strip().upper() for s in text.split(",") if s.strip()))
@@ -380,23 +380,7 @@ def main():
         st.dataframe(table.astype(str), hide_index=True)
 
     sym = st.selectbox("اعرض شارت", list(results))
-    r, full_df = results[sym], data[sym]
-    df = full_df.tail(500)
-    fig = go.Figure(go.Candlestick(x=df.index, open=df["Open"], high=df["High"],
-                                   low=df["Low"], close=df["Close"], name=sym))
-    if r["used"]:  # wave numbers only, no connecting line
-        fig.add_scatter(
-            x=[full_df.index[p[0]] for p in r["used"]],
-            y=[p[1] for p in r["used"]], mode="markers+text", name="العد",
-            text=[str(i) for i in range(len(r["used"]))],
-            textposition=["top center" if p[2] == "H" else "bottom center"
-                          for p in r["used"]],
-            textfont=dict(size=18), marker=dict(size=9, color="#facc15"))
-    if not pd.isna(r["stop"]):
-        fig.add_hline(y=r["stop"], line_color="red", annotation_text="وقف / إبطال")
-        fig.add_hline(y=r["target"], line_color="green", annotation_text="هدف")
-    fig.update_layout(height=550, xaxis_rangeslider_visible=False)
-    st.plotly_chart(fig)
+    components.html(lines_chart(data[sym], results[sym]), height=420)
     st.caption("عد آلي مبسط لموجات إليوت، وليس توصية. راجع الاختبار التاريخي.")
     if st.checkbox("شغّل الاختبار التاريخي لكل الشركات"):
         show_backtest(data, pct, risk, filters)
