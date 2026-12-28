@@ -98,7 +98,7 @@ def macd_hist(df):
 
 
 def backtest(df, pct, cost_pct=0.05, allow_short=False, filters=None,
-             use_macd=False, allow_long=True):
+             use_macd=False, allow_long=True, allowed=None):
     """Replay history: each setup is judged only on candles known at that time."""
     o, high, low = (df[k].to_numpy() for k in ["Open", "High", "Low"])
     hist = macd_hist(df)
@@ -113,6 +113,8 @@ def backtest(df, pct, cost_pct=0.05, allow_short=False, filters=None,
             continue
         d = 1 if r["used"][-1][2] == "L" else -1
         if (d == -1 and not allow_short) or (d == 1 and not allow_long):
+            continue
+        if allowed is not None and not allowed[k]:
             continue
         if use_macd and d * hist[k] <= 0:
             continue
@@ -202,7 +204,7 @@ def stats(t, risk_pct):
     }
 
 
-def show_backtest(data, pct, risk, filters):
+def show_backtest(data, pct, risk, filters, scanner=False):
     st.subheader("الاختبار التاريخي")
     cost = st.sidebar.number_input("تكلفة كل تنفيذ %", 0.0, 1.0, 0.05, 0.01)
     allow_short = st.sidebar.checkbox("اختبار البيع (الموجات الهابطة)", False)
@@ -231,6 +233,17 @@ def show_backtest(data, pct, risk, filters):
                         {"الحالة": "مع MACD: الأحدث", **stats(m.iloc[h:], risk)}]
         st.write("**تأثير MACD** (بنفس الفلاتر)")
         st.dataframe(pd.DataFrame(compare), hide_index=True)
+    if scanner:
+        strong = []
+        for df in data.values():
+            strong += backtest(df, pct, cost, filters=filters, allowed=strength(df))[0]
+        if strong:
+            st.write("**أثر شرط القوة** (شراء فقط)")
+            st.dataframe(pd.DataFrame([
+                {"الحالة": "مع شرط القوة",
+                 **stats(pd.DataFrame(strong), risk)}]), hide_index=True)
+            st.caption("قارنه بسطر «شراء فقط» في الجدول التالي. "
+                       "شرط الربحية غير مشمول في الاختبار.")
     sides = []
     for label, long_on in [("شراء فقط", True), ("بيع فقط", False)]:
         found = []
@@ -266,6 +279,33 @@ def show_backtest(data, pct, risk, filters):
 
 DEFAULT_SYMBOLS = ("SPX,NDX,SPY,QQQ,NVDA,AAPL,TSLA,MSFT,AMZN,META,GOOGL,CRWD,RDDT,XOM,ARM,"
                    "FSLR,ANET,AVGO,LOW,SBUX,DLTR,CVX,SPCX,ADBE,SNDX,MRVL,KLAC,AEM,ZM,NUE,APD,QCOM,SHOP,ABNB,LYFT,SNOW,DOCU,CSCO,INTC")
+# Large US companies outside banking and insurance. NOT Sharia-screened.
+STRONG_UNIVERSE = (
+    "AAPL,MSFT,NVDA,AVGO,AMD,QCOM,TXN,AMAT,LRCX,KLAC,MU,ADI,MRVL,ANET,CSCO,"
+    "ORCL,CRM,ADBE,NOW,INTU,PANW,CRWD,FTNT,SNPS,CDNS,APH,GLW,ACN,IBM,DELL,"
+    "GOOGL,META,AMZN,SHOP,TSLA,"
+    "LLY,JNJ,MRK,ABBV,TMO,ABT,DHR,ISRG,SYK,BSX,REGN,VRTX,AMGN,"
+    "CAT,DE,HON,GE,ETN,EMR,PH,UNP,UPS,"
+    "LIN,APD,SHW,ECL,NUE,FCX,XOM,CVX,COP,SLB,EOG,"
+    "HD,LOW,TJX,NKE,PG,CL")
+
+
+def strength(df):
+    """True where the stock is in good shape, using only past candles."""
+    c = df["Close"]
+    return ((c > c.rolling(200).mean()) & (c > c.shift(126))
+            & (c >= 0.75 * c.rolling(252, min_periods=200).max())).to_numpy()
+
+
+@st.cache_data(ttl=86400)
+def profit_margin(symbol):
+    import yfinance as yf
+    margin = yf.Ticker(symbol).info.get("profitMargins")
+    if margin is None:
+        raise ValueError("unknown")  # errors are not cached
+    return margin
+
+
 # Yahoo uses different codes for the indexes
 YAHOO = {"SPX": "^GSPC", "NDX": "^NDX"}
 
@@ -364,7 +404,11 @@ def main():
     text = st.sidebar.text_area(
         "الشركات (افصل بفاصلة)",
         DEFAULT_SYMBOLS)
+    scanner = st.sidebar.checkbox("ماسح الأسهم القوية", False)
     interval = st.sidebar.selectbox("الفريم", ["1d", "1h"])
+    if scanner:
+        interval = "1d"  # the strength rules are defined in days
+        st.sidebar.caption("الماسح: يومي، شراء فقط، وقائمته الخاصة.")
     pct = st.sidebar.slider("حجم الموجة (نسبة الانعكاس %)", 1.0, 15.0,
                             5.0 if interval == "1d" else 2.5, 0.5)
 
@@ -378,6 +422,8 @@ def main():
     risk = st.sidebar.slider("المخاطرة لكل صفقة %", 0.25, 3.0, 0.25, 0.25)
     filters = (max_stop, min_rr, wave3_only)
 
+    if scanner:
+        text = STRONG_UNIVERSE
     symbols = list(dict.fromkeys(s.strip().upper() for s in text.split(",") if s.strip()))
     results, data, failed = {}, {}, []
     for sym in symbols:
@@ -405,6 +451,14 @@ def main():
         if ok and use_macd:
             direction = 1 if "صاعدة" in r["direction"] else -1
             ok = direction * macd_hist(data[name])[-1] > 0
+        warning = ""
+        if scanner and ok:
+            ok = "صاعدة" in r["direction"] and bool(strength(data[name])[-1])
+            if ok:
+                try:
+                    ok = profit_margin(name) > 0
+                except Exception:
+                    warning = " | تأكد من ربحيتها بنفسك"
         if not (ok or show_all):
             continue
         dist = abs(r["price"] - r["stop"])
@@ -417,7 +471,7 @@ def main():
             "بعد السعر عن الوقف %": "—" if pd.isna(dist) else f"{dist / r['price']:.2%}",
             "الهدف": fmt(r["target"]), "العائد/المخاطرة": fmt(r["rr"]),
             "الكمية (سهم)": qty if ok else "—",
-            "الحالة": r["note"], "_dist": dist / r["price"]})
+            "الحالة": r["note"] + warning, "_dist": dist / r["price"]})
     rows.sort(key=lambda x: (x["مناسبة"] != "✅", x["_dist"] if x["_dist"] == x["_dist"] else 9))
     good = [x for x in rows if x["مناسبة"]]
     st.subheader(f"الفرص المناسبة الآن: {len(good)}")
@@ -435,7 +489,7 @@ def main():
     components.html(lines_chart(data[sym], results[sym]), height=420)
     st.caption("عد آلي مبسط لموجات إليوت، وليس توصية. راجع الاختبار التاريخي.")
     if st.checkbox("شغّل الاختبار التاريخي لكل الشركات"):
-        show_backtest(data, pct, risk, filters)
+        show_backtest(data, pct, risk, filters, scanner)
 
 
 if __name__ == "__main__":
