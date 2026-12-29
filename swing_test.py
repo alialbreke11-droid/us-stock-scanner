@@ -1,392 +1,269 @@
 """
-اختبار تاريخي لاستراتيجية CARLOS SWING (Unicorn 1H/1D) - شراء فقط.
-دالة الإشارة منسوخة من الكود الأصلي كما هي.
+ماسح الأسبوع والأسبوعين - شراء فقط على الفريم اليومي.
+القواعد ثابتة ومحددة قبل الاختبار، وتُقارن بالدخول العشوائي لنفس الأسهم.
 """
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 import yfinance as yf
 
-st.set_page_config(page_title="اختبار السوينج", page_icon="🧪", layout="wide")
-st.markdown("<style>.block-container{direction:rtl;text-align:right}</style>", unsafe_allow_html=True)
+import app  # قائمة الأسهم والشارت
 
-MIN_SCORE = 65
-MAX_TP1_R = 5.0
-SL_COOLDOWN_HOURS = 48
-EXPIRE_DAYS = 7
-
-WATCHLIST = [
-    "SPX", "NDX", "SPY", "QQQ",
-    "NVDA", "AAPL", "TSLA", "MSFT", "AMZN", "META", "GOOGL", "CRWD", "RDDT",
-    "XOM", "ARM", "FSLR", "ANET", "AVGO", "LOW", "SBUX", "DLTR", "CVX",
-    "SPCX", "ADBE", "SNDX", "MRVL", "KLAC", "AEM", "ZM", "NUE", "APD",
-    "QCOM", "SHOP", "ABNB", "LYFT", "SNOW", "DOCU", "CSCO", "INTC",
-]
+HOLD_DAYS = 10      # أقصى مدة احتفاظ (أيام تداول)
+STOP_ATR = 2.0
+TARGET_ATR = 3.0
+SLOTS = 5           # أقصى عدد صفقات مفتوحة
+MAX_POSITION = 0.2  # أقصى حصة للسهم من الحساب
+RULES = {"اختراق": "إغلاق فوق أعلى 20 يوماً مع حجم تداول قوي",
+         "تصحيح": "هبوط قصير حاد داخل اتجاه صاعد (RSI يومين تحت 10)"}
+RANDOM = "دخول عشوائي (للمقارنة)"
 
 
-def _sw_lows(lows: np.ndarray, wing: int = 3) -> list[int]:
-    return [i for i in range(wing, len(lows) - wing) if lows[i] == np.min(lows[i - wing:i + wing + 1])]
+def symbol_list():
+    both = app.DEFAULT_SYMBOLS.split(",") + app.STRONG_UNIVERSE.split(",")
+    return [s for s in dict.fromkeys(both) if s not in ("SPX", "NDX")]
 
 
-def _sw_highs(highs: np.ndarray, wing: int = 3) -> list[int]:
-    return [i for i in range(wing, len(highs) - wing) if highs[i] == np.max(highs[i - wing:i + wing + 1])]
+@st.cache_data(ttl=900, show_spinner=False)
+def load(symbols: tuple) -> dict:
+    raw = yf.download(list(symbols), period="6y", interval="1d", group_by="ticker",
+                      auto_adjust=True, progress=False, threads=True)
+    now = pd.Timestamp.now(tz="America/New_York")
+    out = {}
+    for s in symbols:
+        try:
+            df = raw[s][["Open", "High", "Low", "Close", "Volume"]].dropna()
+        except KeyError:
+            continue
+        if df.empty:
+            continue
+        if df.index.tz is not None:
+            df.index = df.index.tz_localize(None)
+        # شمعة اليوم لا تحتسب قبل إغلاق السوق
+        if df.index[-1].date() == now.date() and now.hour < 16:
+            df = df.iloc[:-1]
+        if len(df) > 260:
+            out[s] = df
+    return out
 
 
-def _htf_ok(htf_df: pd.DataFrame, price: float, direction: str) -> tuple[bool, str]:
-    if htf_df is None or len(htf_df) < 15:
-        return False, "1D غير متاح"
-    recent = htf_df.iloc[-30:]
-    highs, lows = recent["High"].to_numpy(), recent["Low"].to_numpy()
-    for i in range(len(recent) - 1, 2, -1):
-        if direction == "شراء" and lows[i] > highs[i - 2]:
-            if float(highs[i - 2]) * 0.985 <= price <= float(lows[i]) * 1.02:
-                return True, "متوافق مع FVG 1D"
-        elif direction == "بيع" and highs[i] < lows[i - 2]:
-            if float(highs[i]) * 0.98 <= price <= float(lows[i - 2]) * 1.015:
-                return True, "متوافق مع FVG 1D"
-    return False, "خارج FVG 1D"
-
-
-def detect_unicorn_swing(df_1h: pd.DataFrame, htf_1d: pd.DataFrame, direction: str) -> dict | None:
-    if df_1h is None or len(df_1h) < 40:
-        return None
-    work = df_1h.iloc[-120:].copy()
-    opens, highs, lows, closes = work["Open"].to_numpy(), work["High"].to_numpy(), work["Low"].to_numpy(), work["Close"].to_numpy()
-    n = len(work)
-    cur = float(closes[-1])
-    sw_l, sw_h = _sw_lows(lows, 3), _sw_highs(highs, 3)
-
-    if direction == "شراء":
-        for sw_idx in reversed(sw_l):
-            if sw_idx < 6 or sw_idx > n - 8:
-                continue
-            prev_low = float(lows[sw_idx])
-            sweep_idx, sweep_low = None, prev_low
-            for j in range(sw_idx + 2, min(n - 4, sw_idx + 30)):
-                if lows[j] < prev_low:
-                    sweep_idx = j + int(np.argmin(lows[j:min(n - 3, j + 5)]))
-                    sweep_low = float(lows[sweep_idx])
-                    break
-            if sweep_idx is None or sweep_idx - sw_idx < 3:
-                continue
-            piv_idx = sw_idx + int(np.argmax(highs[sw_idx:sweep_idx]))
-            piv_high = float(highs[piv_idx])
-            if sweep_idx - piv_idx < 2:
-                continue
-            mss_idx = next((k for k in range(sweep_idx + 1, min(n - 1, sweep_idx + 20)) if closes[k] > piv_high), None)
-            if mss_idx is None:
-                continue
-            rng = np.maximum(highs[sweep_idx + 1:mss_idx + 1] - lows[sweep_idx + 1:mss_idx + 1], 1e-9)
-            body_r = float(np.mean(np.abs(closes[sweep_idx + 1:mss_idx + 1] - opens[sweep_idx + 1:mss_idx + 1]) / rng))
-            if body_r < 0.42:
-                continue
-            brk_idx = next((b for b in range(sweep_idx - 1, piv_idx - 1, -1) if closes[b] > opens[b]), None)
-            if brk_idx is None:
-                continue
-            b_lo, b_hi = float(lows[brk_idx]), float(highs[brk_idx])
-            fvg = None
-            for f in range(max(2, sweep_idx + 2), min(n, mss_idx + 3)):
-                if lows[f] > highs[f - 2]:
-                    o_lo, o_hi = max(float(highs[f - 2]), b_lo), min(float(lows[f]), b_hi)
-                    if o_lo <= o_hi:
-                        fvg = (f, o_lo, o_hi)
-                        break
-            if fvg is None:
-                continue
-            f_idx, o_lo, o_hi = fvg
-            if (f_idx + 1 < n and np.min(closes[f_idx + 1:]) < b_lo * 0.997) or cur < b_lo * 0.998:
-                continue
-            bounces, in_z = 0, False
-            for t in range(f_idx + 1, n - 1):
-                if lows[t] <= o_hi and highs[t] >= o_lo:
-                    in_z = True
-                elif in_z and closes[t] > o_hi * 1.001:
-                    bounces += 1
-                    in_z = False
-            if bounces >= 1:
-                continue
-            entry = round(o_hi, 2)
-            sl = round((min(b_lo, sweep_low) if (entry - sweep_low) <= (entry - b_lo) * 1.35 else b_lo) * 0.9985, 2)
-            if sl >= entry:
-                continue
-            risk = entry - sl
-            opp = [float(highs[h]) for h in sw_h if h < piv_idx and highs[h] > entry * 1.004]
-            raw_t1 = max(min(opp) if opp else float(max(highs[mss_idx], piv_high * 1.005)), entry + 2.0 * risk)
-            t1 = round(min(raw_t1, entry + MAX_TP1_R * risk), 2)
-            t2 = round(min(max(t1 * 1.015, entry + 3.0 * risk), entry + (MAX_TP1_R + 2.0) * risk), 2)
-            if (f_idx + 1 < n and float(np.max(highs[f_idx + 1:])) >= t1) or abs((cur - o_hi) / entry) * 100 > 5.0:
-                continue
-            htf_yes, htf_note = _htf_ok(htf_1d, o_lo, "شراء")
-            score_100 = min(100, 45 + (20 if body_r >= 0.62 else (14 if body_r >= 0.50 else 8)) + (20 if htf_yes else 0) + 15)
-            return {
-                "direction": "شراء", "oz_str": f"{o_lo:.2f} - {o_hi:.2f}", "fvg_str": htf_note,
-                "entry": entry, "stop_loss": sl, "target_1": t1, "target_2": t2,
-                "risk": risk, "rr_ratio": round((t1 - entry) / risk, 2),
-                "score_100": score_100, "in_zone": o_lo <= cur <= o_hi * 1.003,
-            }
-    else:
-        for sw_idx in reversed(sw_h):
-            if sw_idx < 6 or sw_idx > n - 8:
-                continue
-            prev_high = float(highs[sw_idx])
-            sweep_idx, sweep_high = None, prev_high
-            for j in range(sw_idx + 2, min(n - 4, sw_idx + 30)):
-                if highs[j] > prev_high:
-                    sweep_idx = j + int(np.argmax(highs[j:min(n - 3, j + 5)]))
-                    sweep_high = float(highs[sweep_idx])
-                    break
-            if sweep_idx is None or sweep_idx - sw_idx < 3:
-                continue
-            piv_idx = sw_idx + int(np.argmin(lows[sw_idx:sweep_idx]))
-            piv_low = float(lows[piv_idx])
-            if sweep_idx - piv_idx < 2:
-                continue
-            mss_idx = next((k for k in range(sweep_idx + 1, min(n - 1, sweep_idx + 20)) if closes[k] < piv_low), None)
-            if mss_idx is None:
-                continue
-            rng = np.maximum(highs[sweep_idx + 1:mss_idx + 1] - lows[sweep_idx + 1:mss_idx + 1], 1e-9)
-            body_r = float(np.mean(np.abs(closes[sweep_idx + 1:mss_idx + 1] - opens[sweep_idx + 1:mss_idx + 1]) / rng))
-            if body_r < 0.42:
-                continue
-            brk_idx = next((b for b in range(sweep_idx - 1, piv_idx - 1, -1) if closes[b] < opens[b]), None)
-            if brk_idx is None:
-                continue
-            b_lo, b_hi = float(lows[brk_idx]), float(highs[brk_idx])
-            fvg = None
-            for f in range(max(2, sweep_idx + 2), min(n, mss_idx + 3)):
-                if highs[f] < lows[f - 2]:
-                    o_lo, o_hi = max(float(highs[f]), b_lo), min(float(lows[f - 2]), b_hi)
-                    if o_lo <= o_hi:
-                        fvg = (f, o_lo, o_hi)
-                        break
-            if fvg is None:
-                continue
-            f_idx, o_lo, o_hi = fvg
-            if (f_idx + 1 < n and np.max(closes[f_idx + 1:]) > b_hi * 1.003) or cur > b_hi * 1.002:
-                continue
-            bounces, in_z = 0, False
-            for t in range(f_idx + 1, n - 1):
-                if lows[t] <= o_hi and highs[t] >= o_lo:
-                    in_z = True
-                elif in_z and closes[t] < o_lo * 0.999:
-                    bounces += 1
-                    in_z = False
-            if bounces >= 1:
-                continue
-            entry = round(o_lo, 2)
-            sl = round((max(b_hi, sweep_high) if (sweep_high - entry) <= (b_hi - entry) * 1.35 else b_hi) * 1.0015, 2)
-            if sl <= entry:
-                continue
-            risk = sl - entry
-            opp = [float(lows[l]) for l in sw_l if l < piv_idx and lows[l] < entry * 0.996]
-            raw_t1 = min(max(opp) if opp else float(min(lows[mss_idx], piv_low * 0.995)), entry - 2.0 * risk)
-            t1 = round(max(raw_t1, entry - MAX_TP1_R * risk), 2)
-            t2 = round(max(min(t1 * 0.985, entry - 3.0 * risk), entry - (MAX_TP1_R + 2.0) * risk), 2)
-            if (f_idx + 1 < n and float(np.min(lows[f_idx + 1:])) <= t1) or abs((o_lo - cur) / entry) * 100 > 5.0:
-                continue
-            htf_yes, htf_note = _htf_ok(htf_1d, o_hi, "بيع")
-            score_100 = min(100, 45 + (20 if body_r >= 0.62 else (14 if body_r >= 0.50 else 8)) + (20 if htf_yes else 0) + 15)
-            return {
-                "direction": "بيع", "oz_str": f"{o_lo:.2f} - {o_hi:.2f}", "fvg_str": htf_note,
-                "entry": entry, "stop_loss": sl, "target_1": t1, "target_2": t2,
-                "risk": risk, "rr_ratio": round((entry - t1) / risk, 2),
-                "score_100": score_100, "in_zone": o_lo * 0.997 <= cur <= o_hi,
-            }
-    return None
-
-
-def step_trade(o, h, l, entry, stop, target, fill):
-    """
-    شمعة واحدة على صفقة شراء. fill = سعر التنفيذ أو None إذا لم تنفذ بعد.
-    ترجع (fill, result, exit_price) و result: None / win / loss / missed
-    """
-    if fill is None:
-        if h >= target and o > entry:
-            return None, "missed", None
-        if l > entry:
-            return None, None, None
-        fill = min(o, entry)
-        if fill <= stop:  # فجوة تحت الوقف: يلغى الأمر
-            return None, "missed", None
-        if l <= stop:
-            return fill, "loss", stop
-        return fill, None, None  # لا نحتسب الهدف في شمعة التنفيذ
-    if o <= stop:
-        return fill, "loss", o
-    if o >= target:
-        return fill, "win", o
-    if l <= stop:  # إذا لمس الاثنين في نفس الشمعة نحسبها خسارة
-        return fill, "loss", stop
-    if h >= target:
-        return fill, "win", target
-    return fill, None, None
-
-
-def summarize(t: pd.DataFrame) -> dict:
-    r = t.sort_values("exit_time")["r"].to_numpy()
-    if len(r) == 0:
-        return {"الصفقات": 0, "نسبة النجاح": "-", "متوسط R": "-", "مجموع R": "-", "معامل الربح": "-", "أقصى تراجع R": "-"}
-    equity = np.concatenate([[0.0], np.cumsum(r)])
-    drawdown = float(np.max(np.maximum.accumulate(equity) - equity))
-    gains, losses = r[r > 0].sum(), -r[r < 0].sum()
+def signals(df: pd.DataFrame, market: pd.Series) -> dict:
+    """إشارات كل يوم، وكل يوم يستخدم بياناته وما قبله فقط."""
+    c, h, lo, v = df["Close"], df["High"], df["Low"], df["Volume"]
+    prev = c.shift()
+    tr = pd.concat([h - lo, (h - prev).abs(), (lo - prev).abs()], axis=1).max(axis=1)
+    delta = c.diff()
+    up = delta.clip(lower=0).ewm(alpha=0.5, adjust=False).mean()
+    down = (-delta.clip(upper=0)).ewm(alpha=0.5, adjust=False).mean()
+    rsi2 = 100 * up / (up + down)
+    s50, s200 = c.rolling(50).mean(), c.rolling(200).mean()
+    base = (c > s200) & (s50 > s200) & market.reindex(df.index).ffill().fillna(0).astype(bool)
     return {
-        "الصفقات": int(len(r)),
-        "نسبة النجاح": f"{(r > 0).mean() * 100:.1f}%",
-        "متوسط R": f"{r.mean():+.2f}",
-        "مجموع R": f"{r.sum():+.1f}",
-        "معامل الربح": f"{gains / losses:.2f}" if losses > 0 else "-",
-        "أقصى تراجع R": f"{drawdown:.1f}",
+        "atr": tr.rolling(14).mean().to_numpy(),
+        "rank": (c / c.shift(126) - 1).to_numpy(),
+        "اختراق": (base & (c > h.shift().rolling(20).max()) & (v > 1.2 * v.shift().rolling(20).mean())).to_numpy(),
+        "تصحيح": (base & (rsi2 < 10)).to_numpy(),
+        RANDOM: base.to_numpy(),
     }
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def load(symbol: str, interval: str) -> pd.DataFrame:
-    sym = {"SPX": "^GSPC", "NDX": "^NDX"}.get(symbol, symbol)
-    period = "730d" if interval == "1h" else "4y"
-    df = yf.download(sym, period=period, interval=interval, progress=False,
-                     auto_adjust=False, threads=False, timeout=20)
-    if df is None or df.empty:
-        return pd.DataFrame()
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df[["Open", "High", "Low", "Close", "Volume"]].dropna().sort_index()
-    idx = pd.DatetimeIndex(df.index)
-    if interval == "1h":
-        idx = idx.tz_localize("America/New_York") if idx.tz is None else idx.tz_convert("America/New_York")
-        df.index = idx
-        # حذف الساعة التي لم تكتمل
-        df = df[df.index + pd.Timedelta(hours=1) <= pd.Timestamp.now(tz="America/New_York")]
-    else:
-        df.index = (idx.tz_localize(None) if idx.tz is not None else idx).normalize()
-    return df
-
-
-def backtest(symbol, h1, d1, days, cost_pct):
-    """شمعة بشمعة: الإشارة ترى فقط الساعات المغلقة والأيام السابقة المكتملة."""
-    trades, seen = [], set()
-    order, cooldown = None, None
-    missed = expired = 0
-    if len(h1) < 60:
-        return trades, missed, expired, 0
-    idx = h1.index
-    opens, highs, lows = h1["Open"].values, h1["High"].values, h1["Low"].values
-    day_of_bar = idx.tz_localize(None).normalize()
-    htf_end = d1.index.searchsorted(day_of_bar, side="left")  # الأيام التي قبل يوم الشمعة
-    start = max(40, idx.searchsorted(idx[-1] - pd.Timedelta(days=days)))
-    for i in range(start, len(h1)):
-        if order is not None:
-            if order["fill"] is None and idx[i] - order["signal"] > pd.Timedelta(days=EXPIRE_DAYS):
-                expired += 1
-                order = None
-            else:
-                fill, result, exit_p = step_trade(
-                    float(opens[i]), float(highs[i]), float(lows[i]),
-                    order["entry"], order["stop"], order["target"], order["fill"],
-                )
-                order["fill"] = fill
-                if result == "missed":
-                    missed += 1
-                    order = None
-                elif result:
-                    risk = fill - order["stop"]
-                    cost = (fill + exit_p) * cost_pct / 100.0
-                    trades.append({
-                        "symbol": symbol, "signal": order["signal"], "exit_time": idx[i],
-                        "entry": fill, "stop": order["stop"], "target": order["target"], "exit": exit_p,
-                        "stop_pct": risk / fill * 100.0,
-                        "r": (exit_p - fill - cost) / risk, "r_gross": (exit_p - fill) / risk,
-                        "score": order["score"], "htf": order["htf"],
-                    })
-                    if result == "loss":
-                        cooldown = idx[i] + pd.Timedelta(hours=SL_COOLDOWN_HOURS)
-                    order = None
-        if order is not None or (cooldown is not None and idx[i] < cooldown):
+def trades_for(symbol, df, sig, rule, cost_pct):
+    o, h, lo, c = (df[k].to_numpy() for k in ("Open", "High", "Low", "Close"))
+    atr, flags, idx = sig["atr"], sig[rule], df.index
+    out, i, n = [], 252, len(df)
+    while i < n - 1:
+        if not flags[i] or not atr[i] > 0:
+            i += 1
             continue
-        setup = detect_unicorn_swing(h1.iloc[max(0, i - 119): i + 1], d1.iloc[max(0, htf_end[i] - 30): htf_end[i]], "شراء")
-        if not setup or setup["score_100"] < MIN_SCORE or setup["oz_str"] in seen:
-            continue
-        if not setup["stop_loss"] < setup["entry"] < setup["target_1"]:
-            continue
-        seen.add(setup["oz_str"])
-        order = {
-            "signal": idx[i], "entry": setup["entry"], "stop": setup["stop_loss"], "target": setup["target_1"],
-            "score": setup["score_100"], "htf": setup["fvg_str"] == "متوافق مع FVG 1D", "fill": None,
-        }
-    still_open = 1 if order is not None and order["fill"] is not None else 0
-    return trades, missed, expired, still_open
+        e = i + 1  # الدخول بافتتاح اليوم التالي
+        entry = o[e]
+        stop, target = entry - STOP_ATR * atr[i], entry + TARGET_ATR * atr[i]
+        exit_p, x = None, e
+        for x in range(e, min(n, e + HOLD_DAYS)):
+            if x > e and o[x] <= stop:
+                exit_p, why = o[x], "وقف بفجوة"
+            elif x > e and o[x] >= target:
+                exit_p, why = o[x], "هدف"
+            elif lo[x] <= stop:  # لو لمس الاثنين نحسبها وقفاً
+                exit_p, why = stop, "وقف"
+            elif h[x] >= target:
+                exit_p, why = target, "هدف"
+            elif x == e + HOLD_DAYS - 1:
+                exit_p, why = c[x], "انتهت المدة"
+            if exit_p is not None:
+                break
+        if exit_p is None:  # لا تزال مفتوحة
+            break
+        cost = (entry + exit_p) * cost_pct / 100
+        out.append({"symbol": symbol, "signal": idx[i], "entry_date": idx[e], "exit_date": idx[x],
+                    "entry": entry, "stop": stop, "exit": exit_p, "why": why,
+                    "r": (exit_p - entry - cost) / (entry - stop),
+                    "pct": (exit_p - entry - cost) / entry * 100,
+                    "rank": sig["rank"][i]})
+        i = x
+    return out
 
 
-st.title("🧪 اختبار CARLOS SWING (1H / 1D)")
-st.caption("شراء فقط. النتيجة تاريخية وليست ضماناً. البيانات من yfinance للجلسة الرسمية.")
-text = st.text_area("الرموز:", ", ".join(WATCHLIST), height=120)
-days = st.selectbox("الفترة (أيام):", [365, 700], index=0)
-cost = st.number_input("العمولة + الانزلاق لكل طرف (%)", 0.0, 1.0, 0.05, 0.01)
-
-if st.button("🧪 شغل الاختبار", type="primary", use_container_width=True):
-    symbols = list(dict.fromkeys(s.strip().upper() for s in text.split(",") if s.strip()))
-    rows, failed = [], []
-    missed = expired = still_open = 0
-    bar = st.progress(0.0)
-    for n, sym in enumerate(symbols):
-        bar.progress(n / len(symbols), text=f"{sym} ({n + 1}/{len(symbols)})")
-        try:
-            h1, d1 = load(sym, "1h"), load(sym, "1d")
-            if len(h1) < 60 or d1.empty:
-                failed.append(sym)
+def portfolio(trades, data, calendar, risk_pct, cost_pct):
+    """محفظة واحدة: حد أقصى للصفقات، وحجم محسوب من المخاطرة، وتقييم يومي."""
+    by_entry = {}
+    for t in trades:
+        by_entry.setdefault(t["entry_date"], []).append(t)
+    closes = pd.DataFrame({s: d["Close"] for s, d in data.items()}).reindex(calendar).ffill()
+    cash, equity, open_pos, curve, taken = 1.0, 1.0, {}, [], 0
+    for day in calendar:
+        for t in sorted(by_entry.get(day, []), key=lambda t: -np.nan_to_num(t["rank"])):
+            if len(open_pos) >= SLOTS or t["symbol"] in open_pos:
                 continue
-            t, m, e, o = backtest(sym, h1, d1, days, cost)
-            rows += t
-            missed, expired, still_open = missed + m, expired + e, still_open + o
-        except Exception as err:
-            failed.append(f"{sym}: {err}")
-    bar.empty()
-    st.session_state["res"] = (pd.DataFrame(rows), missed, expired, still_open, failed, f"{days} يوم / تكلفة {cost}%")
+            shares = min(equity * risk_pct / 100 / (t["entry"] - t["stop"]),
+                         equity * MAX_POSITION / t["entry"], cash / (t["entry"] * (1 + cost_pct / 100)))
+            if shares <= 0:
+                continue
+            cash -= shares * t["entry"] * (1 + cost_pct / 100)
+            open_pos[t["symbol"]] = (shares, t)
+            taken += 1
+        for s, (shares, t) in list(open_pos.items()):
+            if t["exit_date"] <= day:
+                cash += shares * t["exit"] * (1 - cost_pct / 100)
+                del open_pos[s]
+        equity = cash + sum(sh * closes.at[day, s] for s, (sh, _) in open_pos.items())
+        curve.append(equity)
+    return pd.Series(curve, index=calendar), taken
 
-if "res" in st.session_state:
-    t, missed, expired, still_open, failed, label = st.session_state["res"]
-    st.markdown(f"**النتيجة:** {label}")
-    if failed:
-        st.warning("رموز بلا بيانات: " + "، ".join(failed))
-    if t.empty:
-        st.info("لا توجد صفقات مغلقة.")
-    else:
-        t = t.sort_values("signal").reset_index(drop=True)
-        half = len(t) // 2
-        all_s, first, second = summarize(t), summarize(t.iloc[:half]), summarize(t.iloc[half:])
-        equity = np.concatenate([[0.0], np.cumsum(t.sort_values("exit_time")["r"].to_numpy())])
-        dd = float(np.max(np.maximum.accumulate(equity) - equity))
 
-        st.subheader("الحكم حسب الشروط المتفق عليها")
-        checks = [
-            ("50 صفقة على الأقل", len(t) >= 50, str(len(t))),
-            ("متوسط R بعد التكلفة +0.15", t["r"].mean() >= 0.15, f"{t['r'].mean():+.2f}"),
-            ("النصفان موجبان", t["r"].iloc[:half].sum() > 0 and t["r"].iloc[half:].sum() > 0,
-             f"{first['مجموع R']} ثم {second['مجموع R']}"),
-            ("أقصى تراجع 20R أو أقل", dd <= 20, f"{dd:.1f}R"),
-        ]
-        for name, ok, value in checks:
-            st.write(f"{'✅' if ok else '❌'} {name}: {value}")
+def curve_stats(curve):
+    years = (curve.index[-1] - curve.index[0]).days / 365.25
+    yearly = (curve.iloc[-1] / curve.iloc[0]) ** (1 / years) - 1
+    drawdown = 1 - curve / curve.cummax()
+    return yearly * 100, drawdown.max() * 100
 
-        a, b, c = st.columns(3)
-        a.metric("نسبة النجاح", all_s["نسبة النجاح"])
-        b.metric("مجموع R", all_s["مجموع R"])
-        c.metric("معامل الربح", all_s["معامل الربح"])
-        st.caption(
-            f"متوسط بعد الوقف: {t['stop_pct'].mean():.2f}% | متوسط R قبل التكلفة: {t['r_gross'].mean():+.2f} | "
-            f"فاتت: {missed} | انتهت صلاحيتها: {expired} | مفتوحة: {still_open}"
-        )
 
-        ranked = t.sort_values("r", ascending=False)
-        groups = [
-            ("الكل", t), ("النصف الأول", t.iloc[:half]), ("النصف الثاني", t.iloc[half:]),
-            ("بدون أفضل صفقة", ranked.iloc[1:]), ("بدون أفضل 5 صفقات", ranked.iloc[5:]),
-            ("تقييم 80 فأعلى (التي تصلك تنبيهاً)", t[t["score"] >= 80]), ("تقييم أقل من 80", t[t["score"] < 80]),
-        ]
-        st.subheader("مقارنات")
-        st.dataframe(pd.DataFrame([{"المجموعة": k, **summarize(v)} for k, v in groups]),
-                     use_container_width=True, hide_index=True)
-        st.subheader("حسب الرمز")
-        st.dataframe(pd.DataFrame([{"الرمز": k, **summarize(v)} for k, v in t.groupby("symbol")]),
-                     use_container_width=True, hide_index=True)
-        st.download_button("⬇️ تنزيل كل الصفقات CSV", t.to_csv(index=False).encode("utf-8-sig"),
-                           "swing_backtest.csv", "text/csv", use_container_width=True)
+def run_backtest(data, sigs, calendar, risk_pct, cost_pct):
+    rows, results = [], {}
+    for rule in [*RULES, RANDOM]:
+        trades = [t for s, d in data.items() for t in trades_for(s, d, sigs[s], rule, cost_pct)]
+        if not trades:
+            continue
+        t = pd.DataFrame(trades).sort_values("signal").reset_index(drop=True)
+        middle = calendar[len(calendar) // 2]
+        curve, taken = portfolio(trades, data, calendar, risk_pct, cost_pct)
+        yearly, dd = curve_stats(curve)
+        gains, losses = t.r[t.r > 0].sum(), -t.r[t.r < 0].sum()
+        results[rule] = {"n": len(t), "avg": t.r.mean(), "first": t.r[t.signal < middle].mean(),
+                         "second": t.r[t.signal >= middle].mean(), "dd": dd, "yearly": yearly}
+        rows.append({"القاعدة": rule, "الصفقات": len(t), "نسبة النجاح": f"{(t.r > 0).mean() * 100:.0f}%",
+                     "متوسط R": f"{t.r.mean():+.2f}", "متوسط % للصفقة": f"{t.pct.mean():+.2f}%",
+                     "معامل الربح": f"{gains / losses:.2f}" if losses else "-",
+                     "R النصف الأول": f"{results[rule]['first']:+.2f}",
+                     "R النصف الثاني": f"{results[rule]['second']:+.2f}",
+                     "عائد المحفظة سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
+                     "صفقات المحفظة": taken})
+    # مقارنة: الشراء والاحتفاظ
+    closes = pd.DataFrame({s: d["Close"] for s, d in data.items()}).reindex(calendar)
+    for name, curve in [("SPY شراء واحتفاظ", closes["SPY"].ffill() if "SPY" in closes else None),
+                        ("كل أسهم القائمة احتفاظ", (1 + closes.pct_change(fill_method=None).mean(axis=1).fillna(0)).cumprod())]:
+        if curve is not None:
+            yearly, dd = curve_stats(curve.dropna())
+            rows.append({"القاعدة": name, "عائد المحفظة سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%"})
+    return pd.DataFrame(rows).fillna(""), results
+
+
+def verdict(results, rule):
+    r, base = results.get(rule), results.get(RANDOM)
+    if not r or not base:
+        return False, []
+    checks = [
+        ("50 صفقة على الأقل", r["n"] >= 50),
+        ("متوسط R بعد التكلفة +0.15", r["avg"] >= 0.15),
+        ("النصفان موجبان", r["first"] > 0 and r["second"] > 0),
+        ("أفضل من الدخول العشوائي بـ 0.05R", r["avg"] - base["avg"] >= 0.05),
+        ("تراجع المحفظة 10% أو أقل", r["dd"] <= 10),
+    ]
+    return all(ok for _, ok in checks), checks
+
+
+def main():
+    st.set_page_config(page_title="ماسح الأسبوعين", page_icon="📆", layout="wide")
+    st.markdown("<style>.block-container{direction:rtl;text-align:right}</style>", unsafe_allow_html=True)
+    st.title("📆 ماسح الأسبوع والأسبوعين")
+    st.caption("شراء فقط على الفريم اليومي. الدخول بافتتاح اليوم التالي، والخروج بالهدف أو الوقف أو بعد 10 أيام تداول.")
+
+    with st.sidebar:
+        capital = st.number_input("رأس المال ($)", 500.0, 10_000_000.0, 10_000.0, 500.0)
+        risk = st.number_input("المخاطرة لكل صفقة (%)", 0.1, 2.0, 0.5, 0.05)
+        cost = st.number_input("العمولة + الانزلاق لكل طرف (%)", 0.0, 1.0, 0.05, 0.01)
+        text = st.text_area("الرموز", ",".join(symbol_list()), height=200)
+
+    symbols = tuple(dict.fromkeys([s.strip().upper() for s in text.split(",") if s.strip()] + ["SPY"]))
+    with st.spinner("جاري تحميل البيانات..."):
+        data = load(symbols)
+    if "SPY" not in data:
+        st.error("تعذر تحميل البيانات من yfinance، حاول بعد قليل.")
+        return
+    spy = data["SPY"]["Close"]
+    market = (spy > spy.rolling(50).mean()).astype(int)
+    sigs = {s: signals(d, market) for s, d in data.items()}
+    calendar = data["SPY"].index[252:]
+
+    tab_now, tab_test = st.tabs(["🟢 فرص اليوم", "🧪 الاختبار التاريخي (5 سنوات)"])
+
+    with tab_test:
+        if st.button("🧪 شغل الاختبار", type="primary", use_container_width=True):
+            with st.spinner("جاري الاختبار..."):
+                st.session_state["week_bt"] = run_backtest(data, sigs, calendar, risk, cost)
+        if "week_bt" in st.session_state:
+            table, results = st.session_state["week_bt"]
+            st.dataframe(table, use_container_width=True, hide_index=True)
+            for rule in RULES:
+                ok, checks = verdict(results, rule)
+                st.subheader(f"{'✅' if ok else '❌'} {rule}")
+                for name, passed in checks:
+                    st.write(f"{'✅' if passed else '❌'} {name}")
+        st.caption("تنبيه: قائمة الأسهم اختيرت اليوم من شركات نجحت، لذلك النتائج التاريخية أعلى من الواقع. "
+                   "المقارنة العادلة هي مع الدخول العشوائي واحتفاظ القائمة، لا مع الصفر.")
+
+    with tab_now:
+        st.write(f"آخر إغلاق: **{spy.index[-1]:%Y-%m-%d}** — "
+                 f"السوق (SPY فوق متوسط 50): **{'صاعد ✅' if market.iloc[-1] else 'غير مناسب ⛔'}**")
+        if not market.iloc[-1]:
+            st.info("لا شراء الآن: السوق العام تحت متوسطه.")
+        results = st.session_state.get("week_bt", (None, {}))[1]
+        for rule, meaning in RULES.items():
+            st.subheader(rule)
+            st.caption(meaning)
+            if not results:
+                st.warning("لم تُختبر بعد. شغّل الاختبار التاريخي قبل الاعتماد عليها.")
+            elif verdict(results, rule)[0]:
+                st.success("اجتازت الشروط تاريخياً (وليس ضماناً). تابعها ورقياً أولاً.")
+            else:
+                st.error("لم تجتز الشروط: للمشاهدة فقط، لا تدخلها بمال.")
+            found = [s for s in data if sigs[s][rule][-1]]
+            found.sort(key=lambda s: -np.nan_to_num(sigs[s]["rank"][-1]))
+            if not found:
+                st.write("لا توجد فرص اليوم.")
+            for s in found[:10]:
+                card(s, rule, data[s], sigs[s]["atr"][-1], capital, risk)
+
+
+def card(symbol, rule, df, atr, capital, risk):
+    price = float(df["Close"].iloc[-1])
+    stop, target = price - STOP_ATR * atr, price + TARGET_ATR * atr
+    shares = int(min(capital * risk / 100 / (price - stop), capital * MAX_POSITION / price))
+    with st.container(border=True):
+        st.markdown(f"### {symbol}")
+        st.markdown(f"الدخول قرب **{price:.2f}** | الوقف **{stop:.2f}** ({(stop / price - 1) * 100:.1f}%) | "
+                    f"الهدف **{target:.2f}** (+{(target / price - 1) * 100:.1f}%)")
+        st.markdown(f"الكمية: **{shares}** سهم (≈ {shares * price:,.0f}$) | الخسارة عند الوقف ≈ "
+                    f"{shares * (price - stop):,.0f}$ | أقصى مدة: {HOLD_DAYS} أيام تداول")
+        st.caption("يُحسب الوقف والهدف من سعر دخولك الفعلي بنفس المسافة. تأكد من موعد إعلان أرباح الشركة.")
+        st.link_button("فتح في TradingView",
+                       f"https://www.tradingview.com/chart/?symbol={app.TV_CODES.get(symbol, symbol)}&interval=D",
+                       use_container_width=True)
+        if st.toggle("عرض الشارت", key=f"{rule}-{symbol}"):
+            components.html(app.lines_chart(df, {"used": [], "price": price, "stop": stop, "target": target}),
+                            height=420)
+
+
+if __name__ == "__main__":
+    main()
