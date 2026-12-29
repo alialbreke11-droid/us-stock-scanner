@@ -10,6 +10,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+try:
+    from exness_crypto_auto import SYMBOLS_MAP
+except Exception:
+    SYMBOLS_MAP = {}
+
 # ==============================================================================
 # كارلوس إكسنيس ⚡️ — شاشة متابعة وإحصائيات الكريبتو والذهب (1H)
 # ==============================================================================
@@ -185,17 +190,41 @@ def _ksa(v) -> str:
     return "" if pd.isna(ts) else ts.tz_convert("Asia/Riyadh").strftime("%Y-%m-%d %H:%M")
 
 
+def _market(sym: str) -> str:
+    cfg = SYMBOLS_MAP.get(sym, {})
+    if cfg.get("is_gold") or sym.startswith("XAU"):
+        return "ذهب"
+    return "أسهم" if cfg.get("is_stock") or not sym.endswith("USDm") else "كريبتو"
+
+
+def _add_net(df: pd.DataFrame, mult: float) -> pd.DataFrame:
+    """صافي R بعد السبريد التقديري: نسبة السبريد ÷ نسبة المخاطرة."""
+    df = df.copy()
+    df["market"] = df["exness_symbol"].map(_market)
+    spread = df["exness_symbol"].map(
+        lambda x: float(SYMBOLS_MAP.get(x, {}).get("spread_buf_pct", 0.08 if _market(x) == "أسهم" else 0.15))
+    ).astype(float)
+    risk_pct = ((df["entry"] - df["stop_loss"]).abs() / df["entry"] * 100.0).replace(0, np.nan)
+    df["net_r"] = df["r_multiple"] - (spread * mult / risk_pct).fillna(0.0)
+    df.loc[df["exit_price"].isna(), "net_r"] = np.nan  # الصافي للصفقات المغلقة فقط
+    return df
+
+
+def _r(v: float) -> str:
+    return f"\u200e{v:+.2f}R"
+
+
 def _breakdown(df_closed: pd.DataFrame, col: str, title: str) -> pd.DataFrame:
-    if df_closed.empty:
-        return pd.DataFrame(columns=[title, "المغلقة", "الرابحة", "نسبة النجاح", "صافي R"])
     rows = []
     for k, grp in df_closed.groupby(col, dropna=False):
-        lbl = str(k).strip() or "غير مصنف"
         tot = len(grp)
-        wins = int((grp["r_multiple"] > 0).sum())
-        wr = (wins / tot * 100.0) if tot > 0 else 0.0
-        sum_r = float(grp["r_multiple"].sum())
-        rows.append({title: lbl, "المغلقة": tot, "الرابحة": wins, "نسبة النجاح": f"{wr:.1f}%", "صافي R": f"{sum_r:+.2f}R"})
+        wins = int((grp["net_r"] > 0).sum())
+        rows.append({
+            title: str(k).strip() or "غير مصنف", "المغلقة": tot, "الرابحة": wins,
+            "نسبة النجاح": f"{wins / tot * 100.0:.1f}%",
+            "قبل التكلفة": _r(float(grp["r_multiple"].sum())),
+            "بعد التكلفة": _r(float(grp["net_r"].sum())),
+        })
     return pd.DataFrame(rows).sort_values(by="المغلقة", ascending=False)
 
 
@@ -204,10 +233,17 @@ with st.sidebar:
     st.header("⚙️ إعدادات العرض")
     stats_scope = st.radio("نطاق الإحصائيات", ["آخر 7 أيام", "كل السجل"], index=0)
     min_score_view = st.slider("الحد الأدنى للتقييم المعروض", 1, 10, 6, step=1)
+    market_view = st.radio("السوق", ["الكل", "كريبتو", "أسهم", "ذهب"], index=0)
+    cost_mult = st.slider("مضاعف تكلفة السبريد", 0.0, 3.0, 1.0, step=0.25,
+                          help="1 = السبريد المسجل في البوت لكل رمز. ارفعه إذا كان السبريد الفعلي في Exness أعلى.")
     tok, _ = _get_gh_config()
     st.caption("🟢 GitHub Token مفعّل" if tok else "🟡 يعمل بقراءة Raw العامة")
 
 trades_df, data_src = load_trades()
+if not trades_df.empty:
+    trades_df = _add_net(trades_df, cost_mult)
+    if market_view != "الكل":
+        trades_df = trades_df[trades_df["market"] == market_view].copy()
 
 ACTIVE_STATUSES = ["نشطة", "بانتظار الدخول ⏳", "هدف 1 (نصف + BE) 🎯"]
 NON_CLOSED_STATUSES = set(ACTIVE_STATUSES + ["ملغاة (انتهت الصلاحية) ⚪"])
@@ -226,20 +262,20 @@ with tab1:
     st.caption(f"📡 المصدر: **{data_src}** | إجمالي الصفقات في السجل: **{len(trades_df)}** | آخر عرض: **{pd.Timestamp.now(tz='Asia/Riyadh').strftime('%H:%M:%S')}** (السعودية)")
 
     if trades_df.empty:
-        st.info("لم تُسجّل أي صفقات بعد — يعمل البوت تلقائياً كل ساعة عبر GitHub Actions ويسجّل الفرص المؤهلة هنا مباشرة.")
+        st.info("لا توجد صفقات لهذا الاختيار بعد — يعمل البوت تلقائياً كل ساعة عبر GitHub Actions ويسجّل الفرص المؤهلة هنا مباشرة.")
     else:
         act_df = trades_df[
             trades_df["status"].isin(ACTIVE_STATUSES) & (trades_df["score_10"] >= min_score_view)
         ].copy()
         closed_all = trades_df[~trades_df["status"].isin(NON_CLOSED_STATUSES)].copy()
-        wr_all = (int((closed_all["r_multiple"] > 0).sum()) / len(closed_all) * 100.0) if not closed_all.empty else 0.0
-        r_all = float(closed_all["r_multiple"].sum()) if not closed_all.empty else 0.0
+        wr_all = (int((closed_all["net_r"] > 0).sum()) / len(closed_all) * 100.0) if not closed_all.empty else 0.0
+        r_all = float(closed_all["net_r"].sum()) if not closed_all.empty else 0.0
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("النشطة / المعلقة", len(act_df))
         c2.metric("شراء / بيع", f"{int((act_df['direction'] == 'شراء').sum())} 🟢 / {int((act_df['direction'] == 'بيع').sum())} 🔴")
         c3.metric("نسبة النجاح الكلية", f"{wr_all:.1f}%")
-        c4.metric("صافي العائد (R)", f"{r_all:+.2f}R")
+        c4.metric("الصافي بعد التكلفة (R)", _r(r_all))
 
         if act_df.empty:
             st.info("لا توجد صفقات نشطة أو معلقة مطابقة للتقييم حالياً — راجع التبويب 2 و 3 لعرض السجل الكامل.")
@@ -300,10 +336,10 @@ with tab2:
             view_df = view_df[view_df["status"] == f_st]
         show_cols = [
             "open_time", "exness_symbol", "direction", "score_10", "entry", "stop_loss",
-            "target_1", "target_2", "rr_ratio", "status", "r_multiple", "ai_verdict", "btc_gate",
+            "target_1", "target_2", "rr_ratio", "status", "r_multiple", "net_r", "ai_verdict", "btc_gate",
         ]
         st.dataframe(
-            view_df.sort_values(by="id", ascending=False)[show_cols],
+            view_df.sort_values(by="id", ascending=False)[show_cols].round({"net_r": 2}),
             use_container_width=True,
             hide_index=True,
         )
@@ -317,18 +353,22 @@ with tab3:
         if stats_scope == "آخر 7 أيام":
             sc_df = sc_df[sc_df["open_dt"] >= (datetime.now() - timedelta(days=7))].copy()
         closed_df = sc_df[~sc_df["status"].isin(NON_CLOSED_STATUSES)].copy()
-        wins_df = closed_df[closed_df["r_multiple"] > 0]
+        wins_df = closed_df[closed_df["net_r"] > 0]
         win_rate = (len(wins_df) / len(closed_df) * 100.0) if not closed_df.empty else 0.0
         total_r = float(closed_df["r_multiple"].sum()) if not closed_df.empty else 0.0
-        avg_r = float(closed_df["r_multiple"].mean()) if not closed_df.empty else 0.0
+        net_r = float(closed_df["net_r"].sum()) if not closed_df.empty else 0.0
+        avg_r = float(closed_df["net_r"].mean()) if not closed_df.empty else 0.0
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("إجمالي الصفقات", len(sc_df))
         m2.metric("الصفقات المغلقة الفعلية", len(closed_df))
         m3.metric("نسبة النجاح (Win Rate)", f"{win_rate:.1f}%")
-        m4.metric("صافي R (المتوسط)", f"{total_r:+.2f}R ({avg_r:+.2f})")
+        m4.metric("الصافي بعد التكلفة", _r(net_r))
+        st.caption(f"قبل التكلفة: {_r(total_r)} | متوسط الصفقة بعد التكلفة: {_r(avg_r)} | التكلفة تقديرية من سبريد كل رمز")
 
         if not closed_df.empty:
+            st.subheader("🌍 كريبتو مقابل أسهم")
+            st.dataframe(_breakdown(closed_df, "market", "السوق"), use_container_width=True, hide_index=True)
             ca, cb = st.columns(2)
             with ca:
                 st.subheader("📈 شراء مقابل بيع")
