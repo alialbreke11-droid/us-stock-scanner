@@ -94,7 +94,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("⚡ كارلوس إكسنيس — كريبتو وذهب (Unicorn 15m/4h)")
+st.title("⚡ كارلوس إكسنيس — كريبتو وذهب وأسهم أمريكية (Unicorn 15m/4h)")
 
 
 def _get_gh_config() -> tuple[str, str]:
