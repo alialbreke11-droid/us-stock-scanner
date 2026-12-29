@@ -210,6 +210,68 @@ def load_all(symbols, interval):
     return out
 
 
+def badge(text, color):
+    return ("<span style='display:inline-block;padding:3px 10px;border-radius:8px;"
+            f"color:white;margin-left:6px;font-size:14px;background:{color}'>{text}</span>")
+
+
+def status(x, m2):
+    """What to do with a completed setup right now."""
+    after = m2.iloc[x["i"] + 1:]
+    price = float(m2["Close"].iloc[-1])
+    hit_stop = np.flatnonzero((after["Low"] <= x["stop"]).to_numpy())
+    hit_target = np.flatnonzero((after["High"] >= x["target"]).to_numpy())
+    if len(hit_stop) and (not len(hit_target) or hit_stop[0] <= hit_target[0]):
+        return "ضرب الوقف", "#dc2626", False
+    if len(hit_target):
+        return "تحقق الهدف", "#059669", False
+    if price - x["entry"] > 0.5 * (x["entry"] - x["stop"]):
+        return "فات الدخول، لا تلاحقه", "#475569", False
+    return "صالحة للمتابعة", "#059669", True
+
+
+def card(s, x, m15, m2, capital, risk):
+    price = float(m2["Close"].iloc[-1])
+    done = x["stage"] == 7
+    with st.container(border=True):
+        if done:
+            label, color, live = status(x, m2)
+            tags = badge("شراء BUY 🟢", "#059669") + badge(label, color)
+        else:
+            tags = badge(f"قيد التكوين {x['stage']}/7", "#d97706")
+            tags += badge("ليست إشارة دخول", "#475569")
+        when = x["time"].tz_convert("Asia/Riyadh")
+        lines = [f"<b>السعر الحالي:</b> {price:.2f}"]
+        if done:
+            dist = x["entry"] - x["stop"]
+            qty = int(min(capital * risk / 100 / dist, capital / x["entry"]))
+            lines += [
+                f"<b>الدخول:</b> {x['entry']:.2f}",
+                f"<b>وقف الخسارة:</b> {x['stop']:.2f} (يبعد {dist / x['entry']:.2%})",
+                f"<b>الهدف:</b> {x['target']:.2f}",
+                f"<b>العائد/المخاطرة:</b> {(x['target'] - x['entry']) / dist:.2f} | "
+                f"<b>الكمية:</b> {qty} سهم"]
+        lines.append(f"<small>آخر تقدم: {when:%m-%d %H:%M} بتوقيت الرياض</small>")
+        st.markdown("<div dir='rtl' style='text-align:right;line-height:2'>"
+                    f"<h3 style='margin:0'>{s}</h3>{tags}<br>" + "<br>".join(lines)
+                    + "</div>", unsafe_allow_html=True)
+        st.progress(x["stage"] / 7)
+        with st.expander(f"الشروط: {x['stage']} من 7"):
+            st.write("  \n".join(("✅ " if n < x["stage"] else "⬜ ") + name
+                                  for n, name in enumerate(STEPS)))
+        code = app.TV_CODES.get(s, s)
+        st.link_button("📈 افتح في TradingView",
+                       f"https://www.tradingview.com/chart/?symbol={code}&interval=15")
+        if st.toggle("اعرض الشارت مع الوقف والهدف", key=f"c_{s}"):
+            p = x["w"]["p"]
+            # before completion only the price and the structure are shown
+            levels = {"stop": x["stop"], "target": x["target"]} if done else {
+                "stop": np.nan, "target": np.nan}
+            components.html(app.lines_chart(
+                m15, {"used": p, "price": price, **levels}), height=420)
+            st.caption("الأرقام 0 إلى 3 هي نقاط الذيب 1 إلى 4.")
+
+
 def main():
     st.set_page_config(page_title="ماسح موجات الذيب", layout="wide")
     st.title("🐺 ماسح موجات الذيب (شراء فقط)")
@@ -217,6 +279,9 @@ def main():
                        if s not in ("SPX", "NDX"))
     text = st.sidebar.text_area("الشركات", default)
     cost = st.sidebar.number_input("تكلفة كل تنفيذ %", 0.0, 1.0, 0.05, 0.01)
+    capital = st.sidebar.number_input("رأس المال ($)", 100.0, value=10000.0, step=500.0)
+    risk = st.sidebar.slider("المخاطرة لكل صفقة %", 0.25, 3.0, 0.25, 0.25)
+    min_stage = st.sidebar.slider("اعرض من وصل على الأقل إلى شرط", 2, 7, 4)
     symbols = tuple(dict.fromkeys(x.strip().upper() for x in text.split(",") if x.strip()))
     if st.button("🔄 تحديث"):
         st.cache_data.clear()
@@ -253,30 +318,8 @@ def main():
         st.info("لا توجد نماذج في آخر يومي تداول. هذا طبيعي مع سبعة شروط.")
 
     for s, x in sorted(found, key=lambda v: (-v[1]["stage"], v[0])):
-        with st.container(border=True):
-            when = x["time"].tz_convert("Asia/Riyadh")
-            st.subheader(f"{s} — {x['stage']}/7")
-            st.caption(f"آخر تقدم: {when:%m-%d %H:%M} بتوقيت الرياض")
-            st.write("  \n".join(("✅ " if n < x["stage"] else "⬜ ") + name
-                                 for n, name in enumerate(STEPS)))
-            if x["stage"] < 7:
-                continue
-            m2 = frames["2m"][s]
-            price = float(m2["Close"].iloc[-1])
-            st.markdown(f"**الدخول:** {x['entry']:.2f} | **الوقف:** {x['stop']:.2f} | "
-                        f"**الهدف:** {x['target']:.2f} | **السعر:** {price:.2f}")
-            after = m2.iloc[x["i"] + 1:]
-            if (after["Low"] <= x["stop"]).any():
-                st.error("ضرب الوقف")
-            elif (after["High"] >= x["target"]).any():
-                st.success("تحقق الهدف")
-            if st.toggle("الشارت", key=f"c_{s}"):
-                view = frames["15m"][s]
-                p = x["w"]["p"]
-                components.html(app.lines_chart(view, {
-                    "used": p, "price": price, "stop": x["stop"],
-                    "target": x["target"]}), height=420)
-                st.caption("الأرقام 0 إلى 3 هي نقاط الذيب 1 إلى 4.")
+        if x["stage"] >= min_stage:
+            card(s, x, frames["15m"][s], frames["2m"][s], capital, risk)
 
     st.subheader("الاختبار التاريخي (آخر 60 يوماً)")
     if not trades:
