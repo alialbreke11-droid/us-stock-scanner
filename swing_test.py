@@ -1,7 +1,6 @@
 """
-اختبار هايكي آشي + SMC - شراء فقط على الفريم اليومي.
-شموع الهايكي للإشارة فقط، والتنفيذ والوقف بالأسعار الحقيقية.
-القواعد ثابتة ومحددة قبل الاختبار.
+اختبار طريقة خطي الهايكي آشي مع منطقة الطلب - شراء فقط.
+الخطان = أعلى وأسفل آخر شمعة هايكي مغلقة. الشموع والتنفيذ بالأسعار الحقيقية.
 """
 import numpy as np
 import pandas as pd
@@ -11,14 +10,15 @@ import yfinance as yf
 
 import app  # قائمة الأسهم والشارت
 
-MAX_DAYS = 15       # أقصى مدة احتفاظ (أيام تداول)
-SLOTS = 5           # أقصى عدد صفقات مفتوحة
-MAX_POSITION = 0.2  # أقصى حصة للسهم من الحساب
-MAIN = "هايكي + SMC"
-RULES = {MAIN: "سحب سيولة تحت قاع 10 أيام ثم تحول هايكي للأخضر بلا ذيل سفلي",
-         "هايكي وحده": "تحول هايكي للأخضر بلا ذيل سفلي",
-         "SMC وحده": "سحب سيولة: كسر قاع 10 أيام والإغلاق فوقه"}
-RANDOM = "دخول عشوائي (للمقارنة)"
+BREAK_DAYS = 10     # كسر أعلى 10 أيام يثبت منطقة الطلب
+ZONE_LIFE = 60      # عمر المنطقة بالأيام
+TOUCH_DAYS = 5      # يجب لمس المنطقة خلال آخر 5 أيام
+SLOTS = 5
+MAX_POSITION = 0.2
+MAIN = "4 ساعات + ساعة مع منطقة طلب"
+DAILY = "يومي فقط مع منطقة طلب"
+NOZONE = "4 ساعات + ساعة بدون منطقة"
+RULES = [MAIN, DAILY, NOZONE]
 
 
 def symbol_list():
@@ -26,114 +26,194 @@ def symbol_list():
     return [s for s in dict.fromkeys(both) if s not in ("SPX", "NDX")]
 
 
-@st.cache_data(ttl=900, show_spinner=False)
-def load(symbols: tuple) -> dict:
-    raw = yf.download(list(symbols), period="6y", interval="1d", group_by="ticker",
-                      auto_adjust=True, progress=False, threads=True)
-    now = pd.Timestamp.now(tz="America/New_York")
+def _download(symbols, interval, period):
+    """تحميل على دفعات. يرجع قاموس رمز -> شموع."""
     out = {}
-    for s in symbols:
-        try:
-            df = raw[s][["Open", "High", "Low", "Close", "Volume"]].dropna()
-        except KeyError:
-            continue
-        if df.empty:
-            continue
-        if df.index.tz is not None:
-            df.index = df.index.tz_localize(None)
-        # شمعة اليوم لا تحتسب قبل إغلاق السوق
-        if df.index[-1].date() == now.date() and now.hour < 16:
-            df = df.iloc[:-1]
-        if len(df) > 260:
-            out[s] = df
+    for k in range(0, len(symbols), 20):
+        chunk = list(symbols[k:k + 20])
+        raw = yf.download(chunk, period=period, interval=interval, group_by="ticker",
+                          auto_adjust=True, progress=False, threads=True)
+        for s in chunk:
+            try:
+                df = raw[s][["Open", "High", "Low", "Close"]].dropna()
+            except KeyError:
+                continue
+            if not df.empty:
+                out[s] = df
     return out
 
 
-def heikin_ashi(df):
+@st.cache_data(ttl=900, show_spinner=False)
+def load(symbols: tuple) -> dict:
+    daily, hourly = _download(symbols, "1d", "5y"), _download(symbols, "1h", "730d")
+    now = pd.Timestamp.now(tz="America/New_York")
+    out = {}
+    for s in symbols:
+        if s not in daily or s not in hourly:
+            continue
+        d, h = daily[s], hourly[s]
+        if d.index.tz is not None:
+            d.index = d.index.tz_localize(None)
+        if h.index.tz is None:
+            h.index = h.index.tz_localize("America/New_York")
+        else:
+            h.index = h.index.tz_convert("America/New_York")
+        # الشموع المغلقة فقط (آخر شمعة ساعة تنتهي 4:00)
+        close_time = h.index.normalize() + pd.Timedelta(hours=16)
+        end = h.index + pd.Timedelta(hours=1)
+        h = h[end.where(end < close_time, close_time) <= now]
+        if len(d) and d.index[-1].date() == now.date() and now.hour < 16:
+            d = d.iloc[:-1]
+        if len(h) > 300 and len(d) > 200:
+            out[s] = (d, h)
+    return out
+
+
+def heikin_lines(df):
+    """أعلى وأسفل كل شمعة هايكي."""
     o, h, lo, c = (df[k].to_numpy() for k in ("Open", "High", "Low", "Close"))
-    close = (o + h + lo + c) / 4
-    opens = np.empty(len(c))
-    opens[0] = (o[0] + c[0]) / 2
+    ha_close = (o + h + lo + c) / 4
+    ha_open = np.empty(len(c))
+    ha_open[0] = (o[0] + c[0]) / 2
     for i in range(1, len(c)):
-        opens[i] = (opens[i - 1] + close[i - 1]) / 2
-    low = np.minimum(lo, np.minimum(opens, close))
-    return opens, low, close
+        ha_open[i] = (ha_open[i - 1] + ha_close[i - 1]) / 2
+    return np.maximum(h, np.maximum(ha_open, ha_close)), np.minimum(lo, np.minimum(ha_open, ha_close))
 
 
-def signals(df: pd.DataFrame, market: pd.Series) -> dict:
-    """إشارات كل يوم، وكل يوم يستخدم بياناته وما قبله فقط."""
-    c, h, lo = df["Close"], df["High"], df["Low"]
-    prev = c.shift()
-    tr = pd.concat([h - lo, (h - prev).abs(), (lo - prev).abs()], axis=1).max(axis=1)
-    base = (c > c.rolling(200).mean()) & market.reindex(df.index).ffill().fillna(0).astype(bool)
-    base = base.to_numpy()
+def above_prev(close, upper):
+    """إيجابي: الإغلاق فوق أعلى شمعة الهايكي السابقة."""
+    return np.r_[False, close[1:] > upper[:-1]]
 
-    ha_open, ha_low, ha_close = heikin_ashi(df)
-    green = ha_close > ha_open
-    was_red = np.r_[False, ~green[:-1]]
-    turn_green = green & was_red & (ha_low >= ha_open * (1 - 1e-9))
-    turn_red = ~green & np.r_[False, green[:-1]]
 
-    level = lo.shift().rolling(10).min()
-    sweep = (lo < level) & (c > level)
-    recent_sweep = sweep.astype(int).rolling(5, min_periods=1).max().astype(bool)
+def demand_zones(d):
+    """آخر شمعة هابطة قبل كسر قمة. ترجع (يوم الكسر، أسفل، أعلى، يوم الإلغاء)."""
+    o, h, lo, c = (d[k].to_numpy() for k in ("Open", "High", "Low", "Close"))
+    zones, used = [], set()
+    for b in range(BREAK_DAYS, len(c)):
+        if not c[b] > h[b - BREAK_DAYS:b].max():
+            continue
+        for k in range(b - 1, max(b - 6, -1), -1):
+            if c[k] < o[k]:
+                if k not in used:
+                    used.add(k)
+                    broken = np.flatnonzero(c[b + 1:] < lo[k])
+                    dead = b + 1 + broken[0] if len(broken) else len(c)
+                    zones.append((b, lo[k], h[k], dead))
+                break
+    return zones
+
+
+def in_zone(zones, day, price, lows, today_low):
+    """هل لمس السعر منطقة طلب حية خلال آخر أيام وبقي فوق أسفلها؟ (lows: قيعان الأيام المغلقة قبل day)."""
+    for b, z_low, z_high, dead in zones:
+        if not (b < day and day - b <= ZONE_LIFE and dead >= day and price > z_low):
+            continue
+        recent = lows[max(b + 1, day - TOUCH_DAYS + 1):day]
+        lowest = min(today_low, recent.min()) if len(recent) else today_low
+        if lowest <= z_high:
+            return True
+    return False
+
+
+def prepare(d, h):
+    """كل الحسابات لسهم واحد. كل قيمة تعتمد على ما قبلها فقط."""
+    dates = h.index.tz_localize(None).normalize()
+    opens, highs, lows, closes = (h[k].to_numpy() for k in ("Open", "High", "Low", "Close"))
+    # فريم 4 ساعات: كل 4 ساعات من بداية الجلسة
+    number = pd.Series(1, index=dates).groupby(level=0).cumsum().to_numpy() - 1
+    key = pd.MultiIndex.from_arrays([dates, number // 4])
+    group = pd.factorize(key)[0]
+    h4 = h.groupby(group).agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"})
+    up4, low4 = heikin_lines(h4)
+    pos4 = above_prev(h4["Close"].to_numpy(), up4)
+    # آخر شمعة 4 ساعات مغلقة عند إغلاق كل ساعة
+    # آخر شمعة تعتبر نهاية اليوم فقط إذا كانت شمعة 3:30 (وإلا فاليوم لم ينته)
+    day_last = np.r_[dates[1:] != dates[:-1], h.index[-1].hour == 15 and h.index[-1].minute == 30]
+    closed = np.where((number % 4 == 3) | day_last, group, group - 1)
+    up1, _ = heikin_lines(h)
+    both = above_prev(closes, up1) & np.where(closed >= 0, pos4[closed.clip(0)], False)
+    trigger = both & ~np.r_[False, both[:-1]]
+
+    d_up, d_low = heikin_lines(d)
+    d_close, d_lows = d["Close"].to_numpy(), d["Low"].to_numpy()
     return {
-        "atr": tr.rolling(14).mean().to_numpy(),
-        "low5": lo.rolling(5).min().to_numpy(),
-        "rank": (c / c.shift(126) - 1).to_numpy(),
-        "exit": turn_red,
-        MAIN: base & turn_green & recent_sweep.to_numpy(),
-        "هايكي وحده": base & turn_green,
-        "SMC وحده": base & sweep.to_numpy(),
-        RANDOM: base,
+        "dates": dates, "day": d.index.searchsorted(dates), "o": opens, "h": highs, "l": lows, "c": closes,
+        "today_low": pd.Series(lows).groupby(dates).cummin().to_numpy(),
+        "trigger": trigger, "closed4": closed, "low4": low4, "day_last": day_last,
+        "d_dates": d.index, "d_up": d_up, "d_low": d_low, "d_close": d_close, "d_lows": d_lows,
+        "d_pos": above_prev(d_close, d_up), "zones": demand_zones(d),
+        "rank": (d["Close"] / d["Close"].shift(126) - 1).to_numpy(),
     }
 
 
-def stop_price(entry, low5, atr):
-    """تحت قاع آخر 5 أيام، وبمسافة لا تقل عن ATR واحد."""
-    return min(low5, entry - atr)
+def entry_signal(p, i, rule):
+    """عند إغلاق الساعة i: هل توجد إشارة؟ ترجع سعر الوقف أو None."""
+    day = p["day"][i]
+    if day < 1 or day > len(p["d_dates"]):
+        return None
+    if rule == DAILY:
+        if day == len(p["d_dates"]):
+            return None
+        # تقرأ بعد إغلاق اليوم
+        if not (p["day_last"][i] and p["d_pos"][day] and not p["d_pos"][day - 1]):
+            return None
+        if not in_zone(p["zones"], day, p["c"][i], p["d_lows"], p["d_lows"][day]):
+            return None
+        return p["d_low"][day - 1]
+    if not p["trigger"][i] or p["closed4"][i] < 1:
+        return None
+    if rule == MAIN and not in_zone(p["zones"], day, p["c"][i], p["d_lows"], p["today_low"][i]):
+        return None
+    return p["low4"][p["closed4"][i] - 1]  # الخط الأحمر لفريم 4 ساعات
 
 
-def trades_for(symbol, df, sig, rule, cost_pct):
-    o, lo, c = (df[k].to_numpy() for k in ("Open", "Low", "Close"))
-    atr, low5, flags, leave, idx = sig["atr"], sig["low5"], sig[rule], sig["exit"], df.index
-    out, i, n = [], 252, len(df)
+def simulate(symbol, p, rule, cost_pct):
+    out, i, n = [], 40, len(p["c"])
+    o, lo, c = p["o"], p["l"], p["c"]
     while i < n - 1:
-        if not flags[i] or not atr[i] > 0:
+        stop = entry_signal(p, i, rule)
+        e = i + 1  # الدخول بافتتاح الساعة التالية
+        if stop is None or not o[e] > stop:
             i += 1
             continue
-        e = i + 1  # الدخول بافتتاح اليوم التالي
-        entry = o[e]
-        stop = stop_price(entry, low5[i], atr[i])
-        exit_p, x = None, e
+        entry, armed, exit_p, why = o[e], False, None, "مفتوحة"
         for x in range(e, n):
-            # أول تحول للأحمر يعرف عند الإغلاق، فنخرج بافتتاح اليوم الذي يليه
-            if x > e and (leave[x - 1] or x - e >= MAX_DAYS):
-                exit_p, why = o[x], "تحول أحمر" if leave[x - 1] else "انتهت المدة"
-            elif x > e and o[x] <= stop:
+            if x > e and p["day_last"][x - 1]:
+                # إغلاق يومي تحت الخط الأحمر اليومي، بعد ارتفاعه فوق الدخول
+                day = p["day"][x - 1]
+                if 0 < day < len(p["d_dates"]):
+                    line = p["d_low"][day - 1]
+                    armed = armed or line >= entry
+                    if armed and p["d_close"][day] < line:
+                        exit_p, why = o[x], "الخط اليومي"
+                        break
+            if x > e and o[x] <= stop:
                 exit_p, why = o[x], "وقف بفجوة"
-            elif lo[x] <= stop:
-                exit_p, why = stop, "وقف"
-            if exit_p is not None:
                 break
-        if exit_p is None:  # لا تزال مفتوحة
-            break
+            if lo[x] <= stop:
+                exit_p, why = stop, "وقف"
+                break
+        if exit_p is None:  # صفقة مفتوحة تقيّم بآخر سعر
+            exit_p, x = c[n - 1], n - 1
         cost = (entry + exit_p) * cost_pct / 100
-        out.append({"symbol": symbol, "signal": idx[i], "entry_date": idx[e], "exit_date": idx[x],
-                    "entry": entry, "stop": stop, "exit": exit_p, "why": why, "days": x - e,
+        day = min(p["day"][i], len(p["rank"]) - 1)
+        out.append({"symbol": symbol, "signal": p["dates"][i], "entry_date": p["dates"][e],
+                    "exit_date": p["dates"][x], "entry": entry, "stop": stop, "exit": exit_p, "why": why,
+                    "days": int(p["day"][x] - p["day"][e]), "stop_pct": (entry - stop) / entry * 100,
                     "r": (exit_p - entry - cost) / (entry - stop),
                     "pct": (exit_p - entry - cost) / entry * 100,
-                    "rank": sig["rank"][i]})
+                    "rank": p["rank"][max(day - 1, 0)]})
+        if why == "مفتوحة":
+            break
         i = x
     return out
 
 
-def portfolio(trades, data, calendar, risk_pct, cost_pct):
-    """محفظة واحدة: حد أقصى للصفقات، وحجم محسوب من المخاطرة، وتقييم يومي."""
+def portfolio(trades, closes, calendar, risk_pct, cost_pct):
+    """محفظة واحدة: حد أقصى 5 صفقات وحجم محسوب من المخاطرة."""
     by_entry = {}
     for t in trades:
         by_entry.setdefault(t["entry_date"], []).append(t)
-    closes = pd.DataFrame({s: d["Close"] for s, d in data.items()}).reindex(calendar).ffill()
     cash, equity, open_pos, curve, taken = 1.0, 1.0, {}, [], 0
     for day in calendar:
         for t in sorted(by_entry.get(day, []), key=lambda t: -np.nan_to_num(t["rank"])):
@@ -158,61 +238,77 @@ def portfolio(trades, data, calendar, risk_pct, cost_pct):
 def curve_stats(curve):
     years = (curve.index[-1] - curve.index[0]).days / 365.25
     yearly = (curve.iloc[-1] / curve.iloc[0]) ** (1 / years) - 1
-    drawdown = 1 - curve / curve.cummax()
-    return yearly * 100, drawdown.max() * 100
+    return yearly * 100, (1 - curve / curve.cummax()).max() * 100
 
 
-def run_backtest(data, sigs, calendar, risk_pct, cost_pct):
-    rows, results = [], {}
-    for rule in [*RULES, RANDOM]:
-        trades = [t for s, d in data.items() for t in trades_for(s, d, sigs[s], rule, cost_pct)]
+def run_backtest(data, prep, risk_pct, cost_pct):
+    calendar = pd.DatetimeIndex(sorted(set().union(*[set(p["dates"]) for p in prep.values()])))
+    closes = pd.DataFrame({s: d["Close"] for s, (d, _) in data.items()}).reindex(calendar).ffill()
+    rows, checks, all_trades = [], {}, {}
+    for rule in RULES:
+        trades = [t for s, p in prep.items() for t in simulate(s, p, rule, cost_pct)]
         if not trades:
             continue
         t = pd.DataFrame(trades).sort_values("signal").reset_index(drop=True)
         middle = calendar[len(calendar) // 2]
-        curve, taken = portfolio(trades, data, calendar, risk_pct, cost_pct)
+        first, second = t.r[t.signal < middle].mean(), t.r[t.signal >= middle].mean()
+        curve, taken = portfolio(trades, closes, calendar, risk_pct, cost_pct)
         yearly, dd = curve_stats(curve)
         gains, losses = t.r[t.r > 0].sum(), -t.r[t.r < 0].sum()
-        results[rule] = {"n": len(t), "avg": t.r.mean(), "first": t.r[t.signal < middle].mean(),
-                         "second": t.r[t.signal >= middle].mean(), "dd": dd, "yearly": yearly}
-        rows.append({"القاعدة": rule, "الصفقات": len(t), "نسبة النجاح": f"{(t.r > 0).mean() * 100:.0f}%",
-                     "متوسط R": f"{t.r.mean():+.2f}", "متوسط % للصفقة": f"{t.pct.mean():+.2f}%",
-                     "أيام الاحتفاظ": f"{t.days.mean():.1f}",
-                     "معامل الربح": f"{gains / losses:.2f}" if losses else "-",
-                     "R النصف الأول": f"{results[rule]['first']:+.2f}",
-                     "R النصف الثاني": f"{results[rule]['second']:+.2f}",
+        rows.append({"القاعدة": rule, "الصفقات": str(len(t)), "نسبة النجاح": f"{(t.r > 0).mean() * 100:.0f}%",
+                     "متوسط R": f"{t.r.mean():+.2f}", "بدون أفضل 5": f"{t.r.sort_values().iloc[:-5].mean():+.2f}",
+                     "R النصف الأول": f"{first:+.2f}", "R النصف الثاني": f"{second:+.2f}",
+                     "متوسط % للصفقة": f"{t.pct.mean():+.2f}%", "بعد الوقف": f"{t.stop_pct.mean():.1f}%",
+                     "أيام الاحتفاظ": f"{t.days.mean():.1f}", "معامل الربح": f"{gains / losses:.2f}" if losses else "-",
                      "عائد المحفظة سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
-                     "صفقات المحفظة": taken})
-    # مقارنة: الشراء والاحتفاظ
-    closes = pd.DataFrame({s: d["Close"] for s, d in data.items()}).reindex(calendar)
-    for name, curve in [("SPY شراء واحتفاظ", closes["SPY"].ffill() if "SPY" in closes else None),
+                     "مفتوحة": str((t.why == "مفتوحة").sum())})
+        checks[rule] = [("50 صفقة على الأقل", len(t) >= 50), ("متوسط R بعد التكلفة +0.15", t.r.mean() >= 0.15),
+                        ("النصفان موجبان", first > 0 and second > 0), ("تراجع المحفظة 10% أو أقل", dd <= 10)]
+        all_trades[rule] = t
+    for name, curve in [("SPY شراء واحتفاظ", closes["SPY"] if "SPY" in closes else None),
                         ("كل أسهم القائمة احتفاظ", (1 + closes.pct_change(fill_method=None).mean(axis=1).fillna(0)).cumprod())]:
         if curve is not None:
             yearly, dd = curve_stats(curve.dropna())
             rows.append({"القاعدة": name, "عائد المحفظة سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%"})
-    return pd.DataFrame(rows).fillna(""), results
+    return pd.DataFrame(rows).fillna(""), checks, all_trades, f"{calendar[0]:%Y-%m-%d} إلى {calendar[-1]:%Y-%m-%d}"
 
 
-def verdict(results, rule):
-    r, base = results.get(rule), results.get(RANDOM)
-    if not r or not base:
-        return False, []
-    checks = [
-        ("50 صفقة على الأقل", r["n"] >= 50),
-        ("متوسط R بعد التكلفة +0.15", r["avg"] >= 0.15),
-        ("النصفان موجبان", r["first"] > 0 and r["second"] > 0),
-        ("أفضل من الدخول العشوائي بـ 0.05R", r["avg"] - base["avg"] >= 0.05),
-        ("تراجع المحفظة 10% أو أقل", r["dd"] <= 10),
-    ]
-    return all(ok for _, ok in checks), checks
+def todays_signals(prep):
+    """إشارات القاعدة الأساسية في آخر يوم تداول ولم يضرب وقفها بعد."""
+    found = []
+    last = max(p["dates"][-1] for p in prep.values())
+    for s, p in prep.items():
+        for i in np.flatnonzero((p["dates"] == last) & p["trigger"]):
+            stop = entry_signal(p, i, MAIN)
+            if stop is not None and p["c"][i] > stop and not (p["l"][i + 1:] <= stop).any():
+                found.append((s, float(p["c"][i]), float(stop), float(p["c"][-1])))
+                break
+    return last, found
+
+
+def card(symbol, price, stop, now_price, df, capital, risk, passed):
+    shares = int(min(capital * risk / 100 / (price - stop), capital * MAX_POSITION / price))
+    with st.container(border=True):
+        st.markdown(f"### {symbol}")
+        st.markdown(f"سعر الإشارة **{price:.2f}** | الآن **{now_price:.2f}** | "
+                    f"الوقف **{stop:.2f}** ({(stop / price - 1) * 100:.1f}%)")
+        st.markdown(f"الكمية: **{shares}** سهم (≈ {shares * price:,.0f}$)")
+        if not passed:
+            st.caption("القاعدة لم تجتز الاختبار أو لم تختبر بعد: للمتابعة الورقية فقط.")
+        st.link_button("فتح في TradingView",
+                       f"https://www.tradingview.com/chart/?symbol={app.TV_CODES.get(symbol, symbol)}&interval=240",
+                       use_container_width=True)
+        if st.toggle("عرض الشارت اليومي", key=f"chart-{symbol}"):
+            components.html(app.lines_chart(df, {"used": [], "price": price, "stop": stop, "target": np.nan}),
+                            height=420)
 
 
 def main():
-    st.set_page_config(page_title="اختبار هايكي + SMC", page_icon="🧪", layout="wide")
+    st.set_page_config(page_title="اختبار خطي الهايكي", page_icon="🧪", layout="wide")
     st.markdown("<style>.block-container{direction:rtl;text-align:right}</style>", unsafe_allow_html=True)
-    st.title("🧪 هايكي آشي + SMC")
-    st.caption("شراء فقط، يومي. الدخول بافتتاح اليوم التالي، والخروج عند أول تحول للأحمر أو الوقف أو بعد 15 يوماً.")
-
+    st.title("🧪 خطا الهايكي + منطقة الطلب")
+    st.caption("شراء فقط. دخول بإغلاق فوق الخط الأعلى على 4 ساعات والساعة. وقف تحت خط 4 ساعات، "
+               "وخروج بإغلاق يومي تحت الخط اليومي.")
     with st.sidebar:
         capital = st.number_input("رأس المال ($)", 500.0, 10_000_000.0, 10_000.0, 500.0)
         risk = st.number_input("المخاطرة لكل صفقة (%)", 0.1, 2.0, 0.5, 0.05)
@@ -220,73 +316,44 @@ def main():
         text = st.text_area("الرموز", ",".join(symbol_list()), height=200)
 
     symbols = tuple(dict.fromkeys([s.strip().upper() for s in text.split(",") if s.strip()] + ["SPY"]))
-    with st.spinner("جاري تحميل البيانات..."):
+    with st.spinner("جاري تحميل بيانات الساعة واليومي (قد يأخذ دقيقة)..."):
         data = load(symbols)
-    if "SPY" not in data:
+        prep = {s: prepare(d, h) for s, (d, h) in data.items()}
+    if not prep:
         st.error("تعذر تحميل البيانات من yfinance، حاول بعد قليل.")
         return
-    spy = data["SPY"]["Close"]
-    market = (spy > spy.rolling(50).mean()).astype(int)
-    sigs = {s: signals(d, market) for s, d in data.items()}
-    calendar = data["SPY"].index[252:]
+    missing = [s for s in symbols if s not in data]
+    if missing:
+        st.caption("رموز بلا بيانات كافية: " + "، ".join(missing))
 
-    tab_now, tab_test = st.tabs(["🟢 فرص اليوم", "🧪 الاختبار التاريخي (5 سنوات)"])
-
+    tab_test, tab_now = st.tabs(["🧪 الاختبار التاريخي", "🟢 إشارات آخر يوم"])
     with tab_test:
         if st.button("🧪 شغل الاختبار", type="primary", use_container_width=True):
             with st.spinner("جاري الاختبار..."):
-                st.session_state["ha_bt"] = run_backtest(data, sigs, calendar, risk, cost)
-        if "ha_bt" in st.session_state:
-            table, results = st.session_state["ha_bt"]
+                st.session_state["lines_bt"] = run_backtest(data, prep, risk, cost)
+        if "lines_bt" in st.session_state:
+            table, checks, trades, period = st.session_state["lines_bt"]
+            st.write(f"الفترة: {period}")
             st.dataframe(table, use_container_width=True, hide_index=True)
-            for rule in RULES:
-                ok, checks = verdict(results, rule)
-                st.subheader(f"{'✅' if ok else '❌'} {rule}")
-                for name, passed in checks:
-                    st.write(f"{'✅' if passed else '❌'} {name}")
-        st.caption("تنبيه: قائمة الأسهم اختيرت اليوم من شركات نجحت، لذلك النتائج التاريخية أعلى من الواقع. "
-                   "المقارنة العادلة هي مع الدخول العشوائي واحتفاظ القائمة، لا مع الصفر.")
+            for rule, items in checks.items():
+                st.subheader(f"{'✅' if all(ok for _, ok in items) else '❌'} {rule}")
+                for name, ok in items:
+                    st.write(f"{'✅' if ok else '❌'} {name}")
+            if MAIN in trades:
+                st.download_button("⬇️ تنزيل صفقات القاعدة الأساسية",
+                                   trades[MAIN].to_csv(index=False).encode("utf-8-sig"),
+                                   "heikin_lines_trades.csv", "text/csv", use_container_width=True)
+        st.caption("قائمة الأسهم اختيرت اليوم من شركات نجحت، لذلك النتائج التاريخية أعلى من الواقع.")
 
     with tab_now:
-        st.write(f"آخر إغلاق: **{spy.index[-1]:%Y-%m-%d}** — "
-                 f"السوق (SPY فوق متوسط 50): **{'صاعد ✅' if market.iloc[-1] else 'غير مناسب ⛔'}**")
-        if not market.iloc[-1]:
-            st.info("لا شراء الآن: السوق العام تحت متوسطه.")
-        results = st.session_state.get("ha_bt", (None, {}))[1]
-        for rule, meaning in RULES.items():
-            st.subheader(rule)
-            st.caption(meaning)
-            if not results:
-                st.warning("لم تُختبر بعد. شغّل الاختبار التاريخي قبل الاعتماد عليها.")
-            elif verdict(results, rule)[0]:
-                st.success("اجتازت الشروط تاريخياً (وليس ضماناً). تابعها ورقياً أولاً.")
-            else:
-                st.error("لم تجتز الشروط: للمشاهدة فقط، لا تدخلها بمال.")
-            found = [s for s in data if sigs[s][rule][-1]]
-            found.sort(key=lambda s: -np.nan_to_num(sigs[s]["rank"][-1]))
-            if not found:
-                st.write("لا توجد فرص اليوم.")
-            for s in found[:10]:
-                card(s, rule, data[s], sigs[s], capital, risk)
-
-
-def card(symbol, rule, df, sig, capital, risk):
-    price = float(df["Close"].iloc[-1])
-    stop = stop_price(price, sig["low5"][-1], sig["atr"][-1])
-    shares = int(min(capital * risk / 100 / (price - stop), capital * MAX_POSITION / price))
-    with st.container(border=True):
-        st.markdown(f"### {symbol}")
-        st.markdown(f"الدخول قرب **{price:.2f}** | الوقف **{stop:.2f}** ({(stop / price - 1) * 100:.1f}%) | "
-                    "الخروج: أول شمعة هايكي حمراء")
-        st.markdown(f"الكمية: **{shares}** سهم (≈ {shares * price:,.0f}$) | الخسارة عند الوقف ≈ "
-                    f"{shares * (price - stop):,.0f}$")
-        st.caption("الشارت بالشموع الحقيقية. تأكد من موعد إعلان أرباح الشركة.")
-        st.link_button("فتح في TradingView",
-                       f"https://www.tradingview.com/chart/?symbol={app.TV_CODES.get(symbol, symbol)}&interval=D",
-                       use_container_width=True)
-        if st.toggle("عرض الشارت", key=f"{rule}-{symbol}"):
-            components.html(app.lines_chart(df, {"used": [], "price": price, "stop": stop, "target": np.nan}),
-                            height=420)
+        last, found = todays_signals(prep)
+        st.write(f"آخر يوم: **{last:%Y-%m-%d}**")
+        items = st.session_state.get("lines_bt", (None, {}))[1].get(MAIN, [])
+        passed = bool(items) and all(ok for _, ok in items)
+        if not found:
+            st.write("لا توجد إشارات.")
+        for s, price, stop, now_price in found:
+            card(s, price, stop, now_price, data[s][0], capital, risk, passed)
 
 
 if __name__ == "__main__":
