@@ -4,20 +4,7 @@ import json
 import os
 import time
 import urllib.request
-from datetime import datetime, timedelta, timezone
-
-RIYADH_TZ = timezone(timedelta(hours=3))
-
-def _to_riyadh(val) -> str:
-    s = str(val or '').strip()
-    if not s or s.lower() == 'nan':
-        return ''
-    dt = pd.to_datetime(s, errors='coerce')
-    if pd.isna(dt):
-        return s
-    if dt.tzinfo is None:
-        dt = dt.tz_localize('UTC')
-    return dt.tz_convert(RIYADH_TZ).strftime('%Y-%m-%d %H:%M')
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -192,6 +179,12 @@ def _fmt(v: float) -> str:
     return f"{v:.5f}"
 
 
+def _ksa(v) -> str:
+    """تحويل الوقت المسجل (UTC) إلى توقيت السعودية للعرض فقط."""
+    ts = pd.to_datetime(str(v), errors="coerce", utc=True)
+    return "" if pd.isna(ts) else ts.tz_convert("Asia/Riyadh").strftime("%Y-%m-%d %H:%M")
+
+
 def _breakdown(df_closed: pd.DataFrame, col: str, title: str) -> pd.DataFrame:
     if df_closed.empty:
         return pd.DataFrame(columns=[title, "المغلقة", "الرابحة", "نسبة النجاح", "صافي R"])
@@ -230,7 +223,7 @@ with tab1:
         st.cache_data.clear()
         st.rerun()
 
-    st.caption(f"📡 المصدر: **{data_src}** | إجمالي الصفقات في السجل: **{len(trades_df)}** | آخر عرض: **{datetime.now(RIYADH_TZ).strftime('%H:%M:%S')} (بتوقيت الرياض)**")
+    st.caption(f"📡 المصدر: **{data_src}** | إجمالي الصفقات في السجل: **{len(trades_df)}** | آخر عرض: **{pd.Timestamp.now(tz='Asia/Riyadh').strftime('%H:%M:%S')}** (السعودية)")
 
     if trades_df.empty:
         st.info("لم تُسجّل أي صفقات بعد — يعمل البوت تلقائياً كل ساعة عبر GitHub Actions ويسجّل الفرص المؤهلة هنا مباشرة.")
@@ -285,7 +278,7 @@ with tab1:
                     f"<b>الدخول:</b> <code>{_fmt(r['entry'])}</code> | <b>الوقف:</b> <code>{_fmt(r['stop_loss'])}</code> | "
                     f"<b>هدف 1 (1.5R):</b> <code>{_fmt(r['target_1'])}</code> | <b>هدف 2:</b> <code>{_fmt(r['target_2'])}</code> "
                     f"(<b>1:{r['rr_ratio']:.2f}</b>)<br>"
-                    f"<b>وقت الرصد:</b> {_to_riyadh(r['open_time'])} بتوقيت الرياض"
+                    f"<b>وقت الرصد:</b> {_ksa(r['open_time'])} (السعودية)"
                     f"{fut_html}{ai_html}{notes_html}</div></div>",
                     unsafe_allow_html=True,
                 )
@@ -300,14 +293,11 @@ with tab2:
         f_sym = fc1.selectbox("تصفية حسب الرمز", sym_opts)
         f_st = fc2.selectbox("تصفية حسب الحالة", st_opts)
         view_df = trades_df.copy()
+        view_df["open_time"] = view_df["open_time"].map(_ksa)
         if f_sym != "الكل":
             view_df = view_df[view_df["exness_symbol"] == f_sym]
         if f_st != "الكل":
             view_df = view_df[view_df["status"] == f_st]
-        view_df = view_df.copy()
-        for _tc in ("open_time", "close_time"):
-            if _tc in view_df.columns:
-                view_df[_tc] = view_df[_tc].apply(_to_riyadh)
         show_cols = [
             "open_time", "exness_symbol", "direction", "score_10", "entry", "stop_loss",
             "target_1", "target_2", "rr_ratio", "status", "r_multiple", "ai_verdict", "btc_gate",
