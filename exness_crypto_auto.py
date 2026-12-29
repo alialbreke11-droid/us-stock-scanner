@@ -33,6 +33,65 @@ SYMBOLS_MAP = {
     "FILUSDm": {"binance": "FILUSDT", "is_gold": False, "spread_buf_pct": 0.18},
     "HBARUSDm": {"binance": "HBARUSDT", "is_gold": False, "spread_buf_pct": 0.20},
     "XAUUSDm": {"binance": "PAXGUSDT", "yf": "GC=F", "is_gold": True, "spread_buf_pct": 0.04},
+    # أسهم أمريكية متاحة رسمياً في Exness (تُفحص أثناء الجلسة الأمريكية عبر Yahoo Finance)
+    "AAPL": {"binance": "", "yf": "AAPL", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "ADBE": {"binance": "", "yf": "ADBE", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "ADP": {"binance": "", "yf": "ADP", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "AMD": {"binance": "", "yf": "AMD", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "AVGO": {"binance": "", "yf": "AVGO", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "FTNT": {"binance": "", "yf": "FTNT", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "GOOGL": {"binance": "", "yf": "GOOGL", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "IBM": {"binance": "", "yf": "IBM", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "INTC": {"binance": "", "yf": "INTC", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "INTU": {"binance": "", "yf": "INTU", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "META": {"binance": "", "yf": "META", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "MSFT": {"binance": "", "yf": "MSFT", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "NVDA": {"binance": "", "yf": "NVDA", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "CSCO": {"binance": "", "yf": "CSCO", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "AMZN": {"binance": "", "yf": "AMZN", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "TSLA": {"binance": "", "yf": "TSLA", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "SBUX": {"binance": "", "yf": "SBUX", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "NKE": {"binance": "", "yf": "NKE", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "MCD": {"binance": "", "yf": "MCD", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "NFLX": {"binance": "", "yf": "NFLX", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "PYPL": {"binance": "", "yf": "PYPL", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "MA": {"binance": "", "yf": "MA", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "V": {"binance": "", "yf": "V", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "KO": {"binance": "", "yf": "KO", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "PEP": {"binance": "", "yf": "PEP", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "PG": {"binance": "", "yf": "PG", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "MDLZ": {"binance": "", "yf": "MDLZ", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "CVS": {"binance": "", "yf": "CVS", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "ABT": {"binance": "", "yf": "ABT", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "AMGN": {"binance": "", "yf": "AMGN", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "BIIB": {"binance": "", "yf": "BIIB", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "BMY": {"binance": "", "yf": "BMY", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "GILD": {"binance": "", "yf": "GILD", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "ISRG": {"binance": "", "yf": "ISRG", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "JNJ": {"binance": "", "yf": "JNJ", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "LLY": {"binance": "", "yf": "LLY", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "MRK": {"binance": "", "yf": "MRK", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "PFE": {"binance": "", "yf": "PFE", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "BA": {"binance": "", "yf": "BA", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "CSX": {"binance": "", "yf": "CSX", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "LIN": {"binance": "", "yf": "LIN", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "LMT": {"binance": "", "yf": "LMT", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "MMM": {"binance": "", "yf": "MMM", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "SPCX": {"binance": "", "yf": "SPCX", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "TMO": {"binance": "", "yf": "TMO", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "UPS": {"binance": "", "yf": "UPS", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "XOM": {"binance": "", "yf": "XOM", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "CHTR": {"binance": "", "yf": "CHTR", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "CMCSA": {"binance": "", "yf": "CMCSA", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "T": {"binance": "", "yf": "T", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "TMUS": {"binance": "", "yf": "TMUS", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "VZ": {"binance": "", "yf": "VZ", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "BAC": {"binance": "", "yf": "BAC", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "C": {"binance": "", "yf": "C", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "CME": {"binance": "", "yf": "CME", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "JPM": {"binance": "", "yf": "JPM", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "MS": {"binance": "", "yf": "MS", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
+    "WFC": {"binance": "", "yf": "WFC", "is_gold": False, "is_stock": True, "spread_buf_pct": 0.08},
 }
 
 EXEC_TF = "15m"
@@ -156,6 +215,14 @@ def _fmt_price(p: float) -> str:
     return f"{p:.5f}"
 
 
+def is_us_market_open() -> bool:
+    now = datetime.now(timezone.utc)
+    if now.weekday() >= 5:
+        return False
+    mins = now.hour * 60 + now.minute
+    return (14 * 60 + 25) <= mins <= (21 * 60 + 15)
+
+
 def is_gold_market_open() -> bool:
     now_utc = datetime.now(timezone.utc)
     wd = now_utc.weekday()  # Mon=0 ... Sun=6
@@ -195,12 +262,12 @@ def fetch_binance_ohlcv(binance_sym: str, interval: str, limit: int = 220) -> pd
     return pd.DataFrame()
 
 
-def fetch_gold_ohlcv(interval: str) -> pd.DataFrame:
+def fetch_yf_ohlcv(yf_symbol: str, interval: str) -> pd.DataFrame:
     try:
         import yfinance as yf
         yf_int = "15m" if interval == "15m" else "1h"
         yf_per = "15d" if interval == "15m" else "60d"
-        df = yf.download("GC=F", period=yf_per, interval=yf_int, progress=False, auto_adjust=False, threads=False, timeout=8)
+        df = yf.download(yf_symbol, period=yf_per, interval=yf_int, progress=False, auto_adjust=False, threads=False, timeout=8)
         if df is None or df.empty:
             return pd.DataFrame()
         if isinstance(df.columns, pd.MultiIndex):
@@ -215,8 +282,14 @@ def fetch_gold_ohlcv(interval: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def fetch_gold_ohlcv(interval: str) -> pd.DataFrame:
+    return fetch_yf_ohlcv("GC=F", interval)
+
+
 def fetch_ohlcv(exness_sym: str, interval: str, limit: int = 220) -> pd.DataFrame:
     cfg = SYMBOLS_MAP[exness_sym]
+    if cfg.get("is_stock"):
+        return fetch_yf_ohlcv(cfg["yf"], interval)
     # في الباك تست نجح PAXGUSDT للذهب، ونستخدم GC=F كخيار أول مع رجوع تلقائي لـ PAXGUSDT
     if cfg.get("is_gold"):
         df_g = fetch_gold_ohlcv(interval)
@@ -564,7 +637,10 @@ def detect_unicorn(df_15m: pd.DataFrame, htf_4h: pd.DataFrame, direction: str, s
 def analyze_symbol(exness_sym: str, btc_gate: dict) -> list[dict]:
     cfg = SYMBOLS_MAP[exness_sym]
     is_gold = bool(cfg.get("is_gold"))
+    is_stock = bool(cfg.get("is_stock"))
     if is_gold and not is_gold_market_open():
+        return []
+    if is_stock and not is_us_market_open():
         return []
 
     df_15m = fetch_ohlcv(exness_sym, EXEC_TF, limit=180)
@@ -578,7 +654,7 @@ def analyze_symbol(exness_sym: str, btc_gate: dict) -> list[dict]:
         if not r or r["score_100"] < MIN_UNICORN_SCORE:
             continue
 
-        fut = fetch_futures_metrics(cfg["binance"], is_gold=is_gold)
+        fut = fetch_futures_metrics(cfg["binance"], is_gold=(is_gold or is_stock))
         fp, oi_chg, tr = fut["funding_pct"], fut["oi_change_pct"], fut["taker_ratio"]
         score_10 = max(1, min(10, int(round(r["score_100"] / 10.0))))
         zone_key = f"{exness_sym}|{direction}|UNI|{r['oz']}"
@@ -591,7 +667,7 @@ def analyze_symbol(exness_sym: str, btc_gate: dict) -> list[dict]:
             "score_pct": r["score_100"],
             "rr_tp1": r["rr_ratio"],
             "htf_note": r["htf_note"],
-            "btc_gate": btc_gate["state"],
+            "btc_gate": "سهم أمريكي (Exness)" if is_stock else btc_gate["state"],
             "in_zone_now": r["in_zone"],
             "funding_pct": None if not np.isfinite(fp) else fp,
             "oi_change_pct": None if not np.isfinite(oi_chg) else oi_chg,
