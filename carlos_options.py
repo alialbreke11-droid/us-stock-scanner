@@ -497,7 +497,7 @@ def main():
             if not jdf.empty:
                 cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=60)
                 jts = pd.to_datetime(jdf["signal_time"], utc=True, errors="coerce")
-                jdf = jdf[jts >= cutoff].copy()
+                jdf = jdf[(jts >= cutoff) & (jdf["status"].astype(str) != "WATCH")].copy()
             if jdf.empty:
                 st.info("لا توجد صفقات مكتملة مسجّلة خلال آخر 60 يوماً حتى الآن.")
             else:
