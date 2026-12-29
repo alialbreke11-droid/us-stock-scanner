@@ -275,7 +275,8 @@ def card(s, x, m15, m2, capital, risk):
 def main():
     st.set_page_config(page_title="ماسح موجات الذيب", layout="wide")
     st.title("🐺 ماسح موجات الذيب (شراء فقط)")
-    default = ",".join(s for s in app.DEFAULT_SYMBOLS.split(",")
+    both = app.DEFAULT_SYMBOLS.split(",") + app.STRONG_UNIVERSE.split(",")
+    default = ",".join(s for s in dict.fromkeys(both)  # no duplicates
                        if s not in ("SPX", "NDX"))
     text = st.sidebar.text_area("الشركات", default)
     cost = st.sidebar.number_input("تكلفة كل تنفيذ %", 0.0, 1.0, 0.05, 0.01)
