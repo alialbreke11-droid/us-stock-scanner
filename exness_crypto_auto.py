@@ -618,7 +618,7 @@ def detect_unicorn(df_15m: pd.DataFrame, htf_4h: pd.DataFrame, direction: str, s
                 continue
             htf_yes, htf_note = _htf_ok(htf_4h, o_lo, "شراء")
             score_100 = min(100, 45 + (20 if body_r >= 0.62 else (14 if body_r >= 0.50 else 8)) + (20 if htf_yes else 0) + 15)
-            in_zone = o_lo <= cur <= o_hi * 1.003
+            in_zone = cur <= entry  # نشطة فقط إذا وصل السعر فعلاً لنقطة الدخول
             return {
                 "direction": "شراء", "current_price": cur, "oz": f"{_fmt_price(o_lo)}-{_fmt_price(o_hi)}",
                 "entry": entry, "stop_loss": stop_loss, "target_1": t1, "target_2": t2,
@@ -687,7 +687,7 @@ def detect_unicorn(df_15m: pd.DataFrame, htf_4h: pd.DataFrame, direction: str, s
                 continue
             htf_yes, htf_note = _htf_ok(htf_4h, o_hi, "بيع")
             score_100 = min(100, 45 + (20 if body_r >= 0.62 else (14 if body_r >= 0.50 else 8)) + (20 if htf_yes else 0) + 15)
-            in_zone = o_lo * 0.997 <= cur <= o_hi
+            in_zone = cur >= entry  # نشطة فقط إذا وصل السعر فعلاً لنقطة الدخول
             return {
                 "direction": "بيع", "current_price": cur, "oz": f"{_fmt_price(o_lo)}-{_fmt_price(o_hi)}",
                 "entry": entry, "stop_loss": stop_loss, "target_1": t1, "target_2": t2,
@@ -832,9 +832,7 @@ def replay_trade(bars: pd.DataFrame, direction: str, entry: float, sl: float, tp
         filled = next((max(ts, opened) for ts, h, l, c in rows
                        if (legacy or ts < limit) and touched(ts, h, l, c)), None)
         if filled is None:
-            if pending:
-                return {"filled": None, "result": None, "at": None}
-            filled = opened
+            return {"filled": None, "result": None, "at": None}
 
     fill_bar = filled.floor("15min")
     for ts, h, l, c in rows:
@@ -881,7 +879,10 @@ def update_open_trades(df: pd.DataFrame, sent_keys: set[str]) -> tuple[bool, boo
         res = replay_trade(bars, direction, entry, sl, tp1, opened, fill_ts, pending,
                            legacy=(not pending and fill_ts is None))
 
-        if pending and res["filled"] is None:
+        if res["filled"] is None:
+            if not pending:  # صفقة قديمة سُجلت نشطة ولم يلمس السعر دخولها
+                df.at[idx, "status"] = "بانتظار الدخول ⏳"
+                changed = True
             if now_utc - opened >= timedelta(hours=PENDING_EXPIRE_HOURS):
                 df.at[idx, "status"] = "ملغاة (انتهت الصلاحية) ⚪"
                 df.at[idx, "close_time"] = now_utc.strftime("%Y-%m-%d %H:%M")
