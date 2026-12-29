@@ -262,22 +262,84 @@ def fetch_binance_ohlcv(binance_sym: str, interval: str, limit: int = 220) -> pd
     return pd.DataFrame()
 
 
+_YF_CACHE: dict[tuple[str, str], pd.DataFrame] = {}
+
+
+def _clean_yf_df(df: pd.DataFrame, interval: str) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    if not all(c in df.columns for c in ("Open", "High", "Low", "Close", "Volume")):
+        return pd.DataFrame()
+    out = df[["Open", "High", "Low", "Close", "Volume"]].dropna().sort_index(ascending=True)
+    if out.empty:
+        return pd.DataFrame()
+    if out.index.tz is None:
+        out.index = out.index.tz_localize("UTC")
+    else:
+        out.index = out.index.tz_convert("UTC")
+    if interval == "4h":
+        out = out.resample("4h").agg({
+            "Open": "first",
+            "High": "max",
+            "Low": "min",
+            "Close": "last",
+            "Volume": "sum",
+        }).dropna()
+    return out
+
+
+def preload_stock_frames(stock_syms: list[str]) -> int:
+    """Download all US stock frames in 2 clean batch calls (avoids Yahoo thread crashes/rate-limits)."""
+    _YF_CACHE.clear()
+    if not stock_syms:
+        return 0
+    try:
+        import yfinance as yf
+    except Exception as exc:
+        print(f"[YF ERR] yfinance import failed: {exc}")
+        return 0
+
+    for interval, yf_int, yf_per in (("15m", "15m", "15d"), ("4h", "1h", "60d")):
+        try:
+            raw = yf.download(
+                stock_syms,
+                period=yf_per,
+                interval=yf_int,
+                group_by="ticker",
+                progress=False,
+                auto_adjust=False,
+                threads=False,
+            )
+            if raw is None or raw.empty:
+                print(f"[YF WARN] empty batch for {interval}")
+                continue
+            is_multi = isinstance(raw.columns, pd.MultiIndex)
+            for sym in stock_syms:
+                try:
+                    sub = raw[sym] if is_multi else (raw if len(stock_syms) == 1 else None)
+                    if sub is None:
+                        continue
+                    cleaned = _clean_yf_df(sub, interval)
+                    if not cleaned.empty:
+                        _YF_CACHE[(sym, interval)] = cleaned
+                except Exception:
+                    continue
+        except Exception as exc:
+            print(f"[YF ERR] batch {interval}: {exc}")
+    return sum(1 for sym in stock_syms if len(_YF_CACHE.get((sym, "15m"), pd.DataFrame())) >= 40)
+
+
 def fetch_yf_ohlcv(yf_symbol: str, interval: str) -> pd.DataFrame:
+    if (yf_symbol, interval) in _YF_CACHE:
+        return _YF_CACHE[(yf_symbol, interval)]
     try:
         import yfinance as yf
         yf_int = "15m" if interval == "15m" else "1h"
         yf_per = "15d" if interval == "15m" else "60d"
         df = yf.download(yf_symbol, period=yf_per, interval=yf_int, progress=False, auto_adjust=False, threads=False, timeout=8)
-        if df is None or df.empty:
-            return pd.DataFrame()
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
-        df = df[["Open", "High", "Low", "Close", "Volume"]].dropna().sort_index(ascending=True)
-        if df.index.tz is None:
-            df.index = df.index.tz_localize("UTC")
-        if interval == "4h" and not df.empty:
-            df = df.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
-        return df
+        return _clean_yf_df(df, interval)
     except Exception:
         return pd.DataFrame()
 
@@ -817,12 +879,27 @@ def main() -> None:
     daily_halted = is_daily_loss_cap_hit(df)
     btc_gate = get_btc_gate()
 
+    new_added = 0
+    skipped_ai = 0
+    skipped_dedup = 0
+    candidates = 0
+    stock_ok = 0
+    us_open = is_us_market_open()
+    stock_syms = [s for s, c in SYMBOLS_MAP.items() if c.get("is_stock")]
+
     if not daily_halted:
+        if us_open and stock_syms:
+            stock_ok = preload_stock_frames(stock_syms)
+            print(f"[US STOCKS] market_open=True loaded={stock_ok}/{len(stock_syms)}")
+        else:
+            print(f"[US STOCKS] market_open={us_open} (skipped outside 14:25-21:15 UTC)")
+
         with ThreadPoolExecutor(max_workers=5) as ex:
             results = list(ex.map(lambda s: analyze_symbol(s, btc_gate), list(SYMBOLS_MAP.keys())))
 
         for res_list in results:
             for it in res_list:
+                candidates += 1
                 sym = it["exness_symbol"]
                 direction = it["direction"]
 
@@ -844,8 +921,10 @@ def main() -> None:
                         in_cooldown = True
 
                 if not (active_same.empty and same_zone.empty and not in_cooldown):
+                    skipped_dedup += 1
                     continue
                 if it["ai_verdict"] == "تجاهل":
+                    skipped_ai += 1
                     continue
 
                 init_st = "نشطة" if it["in_zone"] else "بانتظار الدخول ⏳"
@@ -878,6 +957,7 @@ def main() -> None:
                 }
                 df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
                 changed = True
+                new_added += 1
                 time.sleep(0.01)
 
                 akey = f"OPEN|{it['zone_key']}"
@@ -910,7 +990,7 @@ def main() -> None:
         save_trades(df)
     if log_changed or not os.path.exists(ALERTS_LOG_FILE):
         save_alerts_log(sent_keys)
-    print(f"Done [UNICORN]: {len(df)} total trades | BTC gate: {btc_gate['state']} | Daily halt: {daily_halted}")
+    print(f"Done [UNICORN]: total={len(df)} | new_added={new_added} | candidates={candidates} | "f"skip_dedup={skipped_dedup} | skip_ai={skipped_ai} | stocks_ok={stock_ok}/{len(stock_syms)} | "f"us_open={us_open} | BTC={btc_gate['state']} | halt={daily_halted}")
 
 
 if __name__ == "__main__":
