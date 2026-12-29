@@ -488,6 +488,43 @@ def main():
         if x["stage"] >= min_stage:
             card(s, x, frames["15m"][s], frames["2m"][s], capital, risk)
 
+    st.subheader("📒 سجل الصفقات المكتملة (آخر 60 يوماً)")
+    from pathlib import Path
+    csv_path = Path("wolfe_trades.csv")
+    if csv_path.exists():
+        try:
+            jdf = pd.read_csv(csv_path)
+            if not jdf.empty:
+                cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=60)
+                jts = pd.to_datetime(jdf["signal_time"], utc=True, errors="coerce")
+                jdf = jdf[jts >= cutoff].copy()
+            if jdf.empty:
+                st.info("لا توجد صفقات مكتملة مسجّلة خلال آخر 60 يوماً حتى الآن.")
+            else:
+                jdf["وقت الإشارة"] = (
+                    pd.to_datetime(jdf["signal_time"], utc=True, errors="coerce")
+                    .dt.tz_convert("Asia/Riyadh")
+                    .dt.strftime("%m-%d %H:%M")
+                )
+                status_map = {"OPEN": "مفتوحة ⏳", "WIN": "ربح ✅", "LOSS": "خسارة ❌"}
+                jdf["الحالة"] = jdf["status"].astype(str).map(lambda v: status_map.get(v, v))
+                show_cols = {
+                    "symbol": "الشركة",
+                    "وقت الإشارة": "وقت الإشارة",
+                    "entry": "الدخول",
+                    "stop": "الوقف",
+                    "target": "الهدف",
+                    "rr": "R:R",
+                    "الحالة": "الحالة",
+                    "R": "صافي R",
+                }
+                avail = [c for c in show_cols if c in jdf.columns]
+                st.dataframe(jdf[avail].rename(columns=show_cols), hide_index=True, use_container_width=True)
+        except Exception:
+            st.warning("تعذر قراءة wolfe_trades.csv حالياً.")
+    else:
+        st.info("سيظهر الجدول هنا تلقائياً بعد أول تشغيل لبوت wolfe_auto_alerts.py.")
+
     st.subheader("الاختبار التاريخي (آخر 60 يوماً)")
     if not trades:
         st.write("لا توجد صفقات مغلقة.")
