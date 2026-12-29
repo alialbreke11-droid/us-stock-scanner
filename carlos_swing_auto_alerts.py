@@ -431,6 +431,16 @@ def main() -> None:
     for c in TRADE_COLUMNS:
         if c not in df.columns:
             df[c] = ""
+    # Force explicit dtypes so Pandas never crashes writing strings into all-NaN float64 columns
+    str_cols = ("symbol", "direction", "market_align", "open_time", "close_time", "ob_zone", "fvg_zone", "size_label", "status", "notes")
+    for c in str_cols:
+        df[c] = df[c].fillna("").astype(str)
+    num_cols = ("risk_usd", "entry", "stop_loss", "target_1", "target_2", "rr_ratio", "exit_price", "pnl_pct")
+    for c in num_cols:
+        df[c] = pd.to_numeric(df[c], errors="coerce").astype(float)
+    df["shares"] = pd.to_numeric(df["shares"], errors="coerce").fillna(0).astype(int)
+    df["score_10"] = pd.to_numeric(df["score_10"], errors="coerce").fillna(0).astype(int)
+    df["tp1_hit"] = df["tp1_hit"].astype(str).str.lower().isin(["true", "1", "yes"])
     sent = set(pd.read_csv(ALERTS_LOG_FILE)["alert_key"].dropna().astype(str).tolist()) if os.path.exists(ALERTS_LOG_FILE) else set()
     changed, keys_changed = update_open_trades(df, sent)
 
