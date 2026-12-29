@@ -4,7 +4,20 @@ import json
 import os
 import time
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+RIYADH_TZ = timezone(timedelta(hours=3))
+
+def _to_riyadh(val) -> str:
+    s = str(val or '').strip()
+    if not s or s.lower() == 'nan':
+        return ''
+    dt = pd.to_datetime(s, errors='coerce')
+    if pd.isna(dt):
+        return s
+    if dt.tzinfo is None:
+        dt = dt.tz_localize('UTC')
+    return dt.tz_convert(RIYADH_TZ).strftime('%Y-%m-%d %H:%M')
 
 import numpy as np
 import pandas as pd
@@ -217,7 +230,7 @@ with tab1:
         st.cache_data.clear()
         st.rerun()
 
-    st.caption(f"📡 المصدر: **{data_src}** | إجمالي الصفقات في السجل: **{len(trades_df)}** | آخر عرض: **{datetime.now().strftime('%H:%M:%S')}**")
+    st.caption(f"📡 المصدر: **{data_src}** | إجمالي الصفقات في السجل: **{len(trades_df)}** | آخر عرض: **{datetime.now(RIYADH_TZ).strftime('%H:%M:%S')} (بتوقيت الرياض)**")
 
     if trades_df.empty:
         st.info("لم تُسجّل أي صفقات بعد — يعمل البوت تلقائياً كل ساعة عبر GitHub Actions ويسجّل الفرص المؤهلة هنا مباشرة.")
@@ -272,7 +285,7 @@ with tab1:
                     f"<b>الدخول:</b> <code>{_fmt(r['entry'])}</code> | <b>الوقف:</b> <code>{_fmt(r['stop_loss'])}</code> | "
                     f"<b>هدف 1 (1.5R):</b> <code>{_fmt(r['target_1'])}</code> | <b>هدف 2:</b> <code>{_fmt(r['target_2'])}</code> "
                     f"(<b>1:{r['rr_ratio']:.2f}</b>)<br>"
-                    f"<b>وقت الرصد:</b> {r['open_time']}"
+                    f"<b>وقت الرصد:</b> {_to_riyadh(r['open_time'])} بتوقيت الرياض"
                     f"{fut_html}{ai_html}{notes_html}</div></div>",
                     unsafe_allow_html=True,
                 )
@@ -291,6 +304,10 @@ with tab2:
             view_df = view_df[view_df["exness_symbol"] == f_sym]
         if f_st != "الكل":
             view_df = view_df[view_df["status"] == f_st]
+        view_df = view_df.copy()
+        for _tc in ("open_time", "close_time"):
+            if _tc in view_df.columns:
+                view_df[_tc] = view_df[_tc].apply(_to_riyadh)
         show_cols = [
             "open_time", "exness_symbol", "direction", "score_10", "entry", "stop_loss",
             "target_1", "target_2", "rr_ratio", "status", "r_multiple", "ai_verdict", "btc_gate",
