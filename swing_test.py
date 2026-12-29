@@ -19,6 +19,8 @@ MAIN = "4 ساعات + ساعة مع منطقة طلب"
 DAILY = "يومي فقط مع منطقة طلب"
 NOZONE = "4 ساعات + ساعة بدون منطقة"
 RULES = [MAIN, DAILY, NOZONE]
+FOLLOW = NOZONE                 # القاعدة التي نتابعها ورقياً
+RECORD_START = "2026-12-29"     # السجل الورقي يحسب من هذا التاريخ
 
 
 def symbol_list():
@@ -196,10 +198,12 @@ def simulate(symbol, p, rule, cost_pct):
         if exit_p is None:  # صفقة مفتوحة تقيّم بآخر سعر
             exit_p, x = c[n - 1], n - 1
         cost = (entry + exit_p) * cost_pct / 100
+        # خط الخروج اليومي للصفقة المفتوحة، إذا تفعل
+        line = p["d_low"][-1] if why == "مفتوحة" and armed else np.nan
         day = min(p["day"][i], len(p["rank"]) - 1)
         out.append({"symbol": symbol, "signal": p["dates"][i], "entry_date": p["dates"][e],
                     "exit_date": p["dates"][x], "entry": entry, "stop": stop, "exit": exit_p, "why": why,
-                    "days": int(p["day"][x] - p["day"][e]), "stop_pct": (entry - stop) / entry * 100,
+                    "days": int(p["day"][x] - p["day"][e]), "line": line, "now": c[n - 1], "stop_pct": (entry - stop) / entry * 100,
                     "r": (exit_p - entry - cost) / (entry - stop),
                     "pct": (exit_p - entry - cost) / entry * 100,
                     "rank": p["rank"][max(day - 1, 0)]})
@@ -273,34 +277,89 @@ def run_backtest(data, prep, risk_pct, cost_pct):
     return pd.DataFrame(rows).fillna(""), checks, all_trades, f"{calendar[0]:%Y-%m-%d} إلى {calendar[-1]:%Y-%m-%d}"
 
 
-def todays_signals(prep):
-    """إشارات القاعدة الأساسية في آخر يوم تداول ولم يضرب وقفها بعد."""
-    found = []
+def follow(prep, cost_pct):
+    """صفقات القاعدة المتابعة: كلها محسوبة من الأسعار، فلا تضيع إذا لم تفتح الشاشة."""
+    trades, waiting = [], []
     last = max(p["dates"][-1] for p in prep.values())
     for s, p in prep.items():
-        for i in np.flatnonzero((p["dates"] == last) & p["trigger"]):
-            stop = entry_signal(p, i, MAIN)
-            if stop is not None and p["c"][i] > stop and not (p["l"][i + 1:] <= stop).any():
-                found.append((s, float(p["c"][i]), float(stop), float(p["c"][-1])))
-                break
-    return last, found
+        mine = simulate(s, p, FOLLOW, cost_pct)
+        trades += mine
+        n = len(p["c"])
+        stop = entry_signal(p, n - 1, FOLLOW)  # إشارة على آخر ساعة مغلقة
+        holding = any(t["why"] == "مفتوحة" for t in mine)
+        if stop is not None and not holding and p["dates"][-1] == last and p["c"][-1] > stop:
+            waiting.append((s, float(p["c"][-1]), float(stop)))
+    return last, trades, waiting
 
 
-def card(symbol, price, stop, now_price, df, capital, risk, passed):
+def trade_table(trades, opened):
+    rows = []
+    for t in sorted(trades, key=lambda t: t["entry_date"], reverse=True):
+        row = {"الرمز": t["symbol"], "تاريخ الدخول": f"{t['entry_date']:%m-%d}",
+               "الدخول": f"{t['entry']:.2f}"}
+        if opened:
+            row.update({"الآن": f"{t['now']:.2f}", "الوقف": f"{t['stop']:.2f}",
+                        "خط الخروج اليومي": "-" if np.isnan(t["line"]) else f"{t['line']:.2f}",
+                        "النتيجة R": f"{(t['now'] - t['entry']) / (t['entry'] - t['stop']):+.2f}"})
+        else:
+            row.update({"تاريخ الخروج": f"{t['exit_date']:%m-%d}", "الخروج": f"{t['exit']:.2f}",
+                        "السبب": t["why"], "النتيجة R": f"{t['r']:+.2f}"})
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def card(symbol, price, stop, df, capital, risk):
     shares = int(min(capital * risk / 100 / (price - stop), capital * MAX_POSITION / price))
     with st.container(border=True):
         st.markdown(f"### {symbol}")
-        st.markdown(f"سعر الإشارة **{price:.2f}** | الآن **{now_price:.2f}** | "
-                    f"الوقف **{stop:.2f}** ({(stop / price - 1) * 100:.1f}%)")
+        st.markdown(f"سعر الإشارة **{price:.2f}** | الوقف **{stop:.2f}** ({(stop / price - 1) * 100:.1f}%)")
         st.markdown(f"الكمية: **{shares}** سهم (≈ {shares * price:,.0f}$)")
-        if not passed:
-            st.caption("القاعدة لم تجتز الاختبار أو لم تختبر بعد: للمتابعة الورقية فقط.")
         st.link_button("فتح في TradingView",
                        f"https://www.tradingview.com/chart/?symbol={app.TV_CODES.get(symbol, symbol)}&interval=240",
                        use_container_width=True)
         if st.toggle("عرض الشارت اليومي", key=f"chart-{symbol}"):
             components.html(app.lines_chart(df, {"used": [], "price": price, "stop": stop, "target": np.nan}),
                             height=420)
+
+
+def show_follow(data, prep, capital, risk, cost):
+    last, trades, waiting = follow(prep, cost)
+    start = pd.Timestamp(RECORD_START)
+    record = [t for t in trades if t["entry_date"] >= start]
+    opened = [t for t in record if t["why"] == "مفتوحة"]
+    closed = [t for t in record if t["why"] != "مفتوحة"]
+
+    st.caption(f"متابعة ورقية لقاعدة «{FOLLOW}» (لم تجتز الشروط، لا تدخلها بمال). آخر بيانات: {last:%Y-%m-%d}")
+    a, b, c = st.columns(3)
+    a.metric("مغلقة (الهدف 50)", len(closed))
+    b.metric("مفتوحة", len(opened))
+    c.metric("متوسط R للمغلقة", f"{np.mean([t['r'] for t in closed]):+.2f}" if closed else "-")
+
+    st.subheader("🆕 إشارات جديدة تنتظر الدخول")
+    if not waiting:
+        st.write("لا توجد الآن. حدّث الصفحة بعد إغلاق الساعة التالية.")
+    for s, price, stop in waiting:
+        card(s, price, stop, data[s][0], capital, risk)
+
+    st.subheader(f"📂 صفقات السجل المفتوحة (منذ {RECORD_START})")
+    if opened:
+        st.dataframe(trade_table(opened, True), use_container_width=True, hide_index=True)
+    else:
+        st.write("لا توجد بعد.")
+
+    st.subheader("✅ صفقات السجل المغلقة")
+    if closed:
+        table = trade_table(closed, False)
+        st.dataframe(table, use_container_width=True, hide_index=True)
+        st.download_button("⬇️ تنزيل السجل", table.to_csv(index=False).encode("utf-8-sig"),
+                           "paper_lines.csv", "text/csv", use_container_width=True)
+    else:
+        st.write("لا توجد بعد.")
+
+    older = [t for t in trades if t["why"] == "مفتوحة" and t["entry_date"] < start]
+    with st.expander(f"صفقات مفتوحة قبل بدء السجل ({len(older)}) - للاطلاع فقط، لا تلحقها"):
+        if older:
+            st.dataframe(trade_table(older, True), use_container_width=True, hide_index=True)
 
 
 def main():
@@ -326,7 +385,7 @@ def main():
     if missing:
         st.caption("رموز بلا بيانات كافية: " + "، ".join(missing))
 
-    tab_test, tab_now = st.tabs(["🧪 الاختبار التاريخي", "🟢 إشارات آخر يوم"])
+    tab_now, tab_test = st.tabs(["📋 متابعة الصفقات", "🧪 الاختبار التاريخي"])
     with tab_test:
         if st.button("🧪 شغل الاختبار", type="primary", use_container_width=True):
             with st.spinner("جاري الاختبار..."):
@@ -346,14 +405,7 @@ def main():
         st.caption("قائمة الأسهم اختيرت اليوم من شركات نجحت، لذلك النتائج التاريخية أعلى من الواقع.")
 
     with tab_now:
-        last, found = todays_signals(prep)
-        st.write(f"آخر يوم: **{last:%Y-%m-%d}**")
-        items = st.session_state.get("lines_bt", (None, {}))[1].get(MAIN, [])
-        passed = bool(items) and all(ok for _, ok in items)
-        if not found:
-            st.write("لا توجد إشارات.")
-        for s, price, stop, now_price in found:
-            card(s, price, stop, now_price, data[s][0], capital, risk, passed)
+        show_follow(data, prep, capital, risk, cost)
 
 
 if __name__ == "__main__":
