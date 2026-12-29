@@ -1,0 +1,30 @@
+name: Wolfe Wave Auto Alerts
+
+on:
+  schedule:
+    - cron: "*/30 13-21 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install yfinance pandas numpy requests
+      - env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python wolfe_auto_alerts.py
+      - run: |
+          if [ -f wolfe_trades.csv ]; then
+            git config user.name "wolfe-bot"
+            git config user.email "wolfe-bot@users.noreply.github.com"
+            git add wolfe_trades.csv
+            git diff --cached --quiet || (git commit -m "Update wolfe_trades.csv" && git push)
+          fi
