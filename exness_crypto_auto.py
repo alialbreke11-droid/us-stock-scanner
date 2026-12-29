@@ -128,6 +128,7 @@ TRADE_COLUMNS = [
     "r_multiple",
     "pnl_pct",
     "notes",
+    "fill_time",
 ]
 
 BINANCE_SPOT_BASES = [
@@ -176,7 +177,7 @@ def load_trades() -> pd.DataFrame:
     for col in TRADE_COLUMNS:
         if col not in df.columns:
             df[col] = ""
-    str_cols = ("exness_symbol", "binance_symbol", "direction", "zone_key", "open_time", "close_time", "btc_gate", "ai_verdict", "ai_reason", "status", "notes")
+    str_cols = ("exness_symbol", "binance_symbol", "direction", "zone_key", "open_time", "close_time", "btc_gate", "ai_verdict", "ai_reason", "status", "notes", "fill_time")
     for col in str_cols:
         df[col] = df[col].fillna("").astype(str)
     num_cols = ("entry", "stop_loss", "target_1", "target_2", "rr_ratio", "funding_pct", "oi_change_pct", "taker_ratio", "exit_price", "r_multiple", "pnl_pct")
@@ -764,6 +765,14 @@ def analyze_symbol(exness_sym: str, btc_gate: dict) -> list[dict]:
 # ==============================================================================
 # Trade Lifecycle Updater & Weekly Stats Helper
 # ==============================================================================
+def trade_cost_r(row) -> float:
+    """تكلفة السبريد التقديرية بوحدة R (نسبة السبريد ÷ نسبة المخاطرة)."""
+    entry, sl = float(row["entry"]), float(row["stop_loss"])
+    risk_pct = abs(entry - sl) / entry * 100.0 if entry > 0 else 0.0
+    spread = float(SYMBOLS_MAP.get(str(row["exness_symbol"]), {}).get("spread_buf_pct", 0.15))
+    return spread / risk_pct if risk_pct > 0 else 0.0
+
+
 def weekly_stats_line(df: pd.DataFrame) -> str:
     if df.empty:
         return "📊 إحصائيات الأسبوع: لا توجد صفقات مغلقة بعد"
@@ -777,7 +786,8 @@ def weekly_stats_line(df: pd.DataFrame) -> str:
     tot = len(week_c)
     wr = wins / tot * 100.0
     total_r = float(week_c["r_multiple"].sum())
-    return f"📊 الأسبوع: {tot} مغلقة | نجاح <b>{wr:.1f}%</b> | صافي <b>{total_r:+.2f}R</b>"
+    net_r = total_r - float(week_c.apply(trade_cost_r, axis=1).sum())
+    return f"📊 الأسبوع: {tot} مغلقة | نجاح <b>{wr:.1f}%</b> | قبل التكلفة <b>{total_r:+.2f}R</b> | بعد التكلفة التقديرية <b>{net_r:+.2f}R</b>"
 
 
 def is_daily_loss_cap_hit(df: pd.DataFrame) -> bool:
@@ -790,6 +800,56 @@ def is_daily_loss_cap_hit(df: pd.DataFrame) -> bool:
     if today_c.empty:
         return False
     return float(today_c["r_multiple"].sum()) <= DAILY_LOSS_CAP_R
+
+
+BAR = pd.Timedelta(minutes=15)
+
+
+def _to_utc(v):
+    ts = pd.to_datetime(str(v), errors="coerce", utc=True)
+    return None if pd.isna(ts) else ts
+
+
+def replay_trade(bars: pd.DataFrame, direction: str, entry: float, sl: float, tp1: float,
+                 opened, filled, pending: bool, legacy: bool = False) -> dict:
+    """يفحص كل شموع 15 دقيقة منذ الرصد بالترتيب، فلا يضيع شيء إذا تأخر تشغيل GitHub.
+
+    شمعة الرصد نفسها يُنظر لإغلاقها فقط، لأن قمتها وقاعها قد يسبقان الرصد.
+    إذا لُمس الوقف والهدف في نفس الشمعة تُحسب وقفاً (الأكثر تحفظاً).
+    """
+    buy = direction == "شراء"
+    open_bar = opened.floor("15min")
+    rows = [(ts, float(h), float(l), float(c)) for ts, h, l, c in
+            zip(bars.index, bars["High"], bars["Low"], bars["Close"]) if ts >= open_bar]
+
+    def touched(ts, h, l, c):
+        if ts == open_bar:
+            h = l = c
+        return l <= entry if buy else h >= entry
+
+    if pending or legacy:
+        limit = opened + timedelta(hours=PENDING_EXPIRE_HOURS)
+        filled = next((max(ts, opened) for ts, h, l, c in rows
+                       if (legacy or ts < limit) and touched(ts, h, l, c)), None)
+        if filled is None:
+            if pending:
+                return {"filled": None, "result": None, "at": None}
+            filled = opened
+
+    fill_bar = filled.floor("15min")
+    for ts, h, l, c in rows:
+        if ts < fill_bar:
+            continue
+        sl_h, sl_l, tp_h, tp_l = h, l, h, l
+        if ts == open_bar:
+            sl_h = sl_l = tp_h = tp_l = c
+        elif ts == fill_bar:
+            tp_h = tp_l = c
+        if (sl_l <= sl) if buy else (sl_h >= sl):
+            return {"filled": filled, "result": "SL", "at": ts + BAR}
+        if (tp_h >= tp1) if buy else (tp_l <= tp1):
+            return {"filled": filled, "result": "TP1", "at": ts + BAR}
+    return {"filled": filled, "result": None, "at": None}
 
 
 def update_open_trades(df: pd.DataFrame, sent_keys: set[str]) -> tuple[bool, bool]:
@@ -806,37 +866,45 @@ def update_open_trades(df: pd.DataFrame, sent_keys: set[str]) -> tuple[bool, boo
         curr_st = str(df.at[idx, "status"])
         risk = max(abs(entry - sl), 1e-8)
 
-        bars = fetch_ohlcv(sym, EXEC_TF, limit=8)
+        now_utc = pd.Timestamp.now(tz="UTC")
+        opened = _to_utc(df.at[idx, "open_time"])
+        if opened is None:
+            continue
+        # نجلب كل الشموع منذ الرصد (حد Binance: 1000 شمعة ≈ 10 أيام)
+        need = int((now_utc - opened) / BAR) + 8
+        bars = fetch_ohlcv(sym, EXEC_TF, limit=max(8, min(1000, need)))
         if bars.empty:
             continue
-        last_high = float(bars["High"].iloc[-4:].max())
-        last_low = float(bars["Low"].iloc[-4:].min())
 
-        if curr_st == "بانتظار الدخول ⏳":
-            try:
-                odt = pd.to_datetime(str(df.at[idx, "open_time"]))
-                if (datetime.now() - odt) >= timedelta(hours=PENDING_EXPIRE_HOURS):
-                    df.at[idx, "status"] = "ملغاة (انتهت الصلاحية) ⚪"
-                    df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                    changed = True
-                    continue
-            except Exception:
-                pass
-            if (direction == "شراء" and last_low <= entry) or (direction == "بيع" and last_high >= entry):
-                curr_st = "نشطة"
-                df.at[idx, "status"] = "نشطة"
+        pending = curr_st == "بانتظار الدخول ⏳"
+        fill_ts = _to_utc(df.at[idx, "fill_time"])
+        res = replay_trade(bars, direction, entry, sl, tp1, opened, fill_ts, pending,
+                           legacy=(not pending and fill_ts is None))
+
+        if pending and res["filled"] is None:
+            if now_utc - opened >= timedelta(hours=PENDING_EXPIRE_HOURS):
+                df.at[idx, "status"] = "ملغاة (انتهت الصلاحية) ⚪"
+                df.at[idx, "close_time"] = now_utc.strftime("%Y-%m-%d %H:%M")
                 changed = True
+            continue
+        if fill_ts is None:
+            df.at[idx, "fill_time"] = res["filled"].strftime("%Y-%m-%d %H:%M")
+            changed = True
+        if pending:
+            curr_st = "نشطة"
+            df.at[idx, "status"] = "نشطة"
 
         if curr_st == "نشطة":
-            hit_sl = (direction == "شراء" and last_low <= sl) or (direction == "بيع" and last_high >= sl)
-            hit_tp1 = (direction == "شراء" and last_high >= tp1) or (direction == "بيع" and last_low <= tp1)
+            hit_sl = res["result"] == "SL"
+            hit_tp1 = res["result"] == "TP1"
+            close_txt = min(res["at"], now_utc).strftime("%Y-%m-%d %H:%M") if res["at"] is not None else ""
 
             if hit_sl:
                 df.at[idx, "status"] = "وقف خسارة ❌"
                 df.at[idx, "exit_price"] = sl
                 df.at[idx, "r_multiple"] = -1.0
                 df.at[idx, "pnl_pct"] = round(((sl - entry) / entry * 100.0) * (1 if direction == "شراء" else -1), 2)
-                df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                df.at[idx, "close_time"] = close_txt
                 changed = True
                 ckey = f"CLOSE|{df.at[idx, 'id']}|SL"
                 if ckey not in sent_keys:
@@ -855,7 +923,7 @@ def update_open_trades(df: pd.DataFrame, sent_keys: set[str]) -> tuple[bool, boo
                 df.at[idx, "exit_price"] = tp1
                 df.at[idx, "r_multiple"] = r_mult
                 df.at[idx, "pnl_pct"] = round(abs((tp1 - entry) / entry * 100.0), 2)
-                df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                df.at[idx, "close_time"] = close_txt
                 changed = True
                 t1k = f"CLOSE|{df.at[idx, 'id']}|TP1"
                 if t1k not in sent_keys:
@@ -928,13 +996,14 @@ def main() -> None:
                     continue
 
                 init_st = "نشطة" if it["in_zone"] else "بانتظار الدخول ⏳"
+                now_txt = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
                 new_row = {
                     "id": int(time.time() * 1000),
                     "exness_symbol": sym,
                     "binance_symbol": it["binance_symbol"],
                     "direction": direction,
                     "zone_key": it["zone_key"],
-                    "open_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    "open_time": now_txt,
                     "close_time": "",
                     "entry": round(it["entry"], 5),
                     "stop_loss": round(it["stop_loss"], 5),
@@ -954,6 +1023,7 @@ def main() -> None:
                     "r_multiple": 0.0,
                     "pnl_pct": 0.0,
                     "notes": it["notes"],
+                    "fill_time": now_txt if it["in_zone"] else "",
                 }
                 df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
                 changed = True
