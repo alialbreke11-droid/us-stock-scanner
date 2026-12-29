@@ -1,858 +1,483 @@
-import base64
-import io
-import json
-import math
-import os
-import time
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+"""Wolfe-wave screener (buy only): 7 conditions across 1h / 15m / 5m / 2m.
 
+Every rule uses only candles and swings that were closed and confirmed at that moment
+(no lookahead, no repainting).
+"""
 import numpy as np
 import pandas as pd
 import streamlit as st
-import yfinance as yf
+import streamlit.components.v1 as components
 
-# ==============================================================================
-# اوبشن كارلوس ⚡️ — منصة عقود الأوبشن الذكية (مرتبطة بـ TERMINAL و SWING)
-# ==============================================================================
-st.set_page_config(
-    page_title="اوبشن كارلوس ⚡️ | CARLOS OPTIONS",
-    page_icon="⚡",
-    layout="wide",
-    initial_sidebar_state="collapsed",
-)
+import app  # reuses DEFAULT_SYMBOLS, TV_CODES, and lines_chart
 
-OPTIONS_TRADES_FILE = "carlos_options_trades.csv"
-UNICORN_TRADES_FILE = "unicorn_trades.csv"
-SWING_TRADES_FILE = "carlos_swing_trades.csv"
-GITHUB_REPO_DEFAULT = "alialbreke11-droid/us-stock-scanner"
-
-TRADE_COLUMNS = [
-    "id",
-    "source",
-    "symbol",
-    "opt_type",
-    "contract_symbol",
-    "expiry",
-    "dte",
-    "strike",
-    "delta",
-    "iv_pct",
-    "market_align",
-    "open_time",
-    "close_time",
-    "stock_entry",
-    "stock_sl",
-    "opt_entry",
-    "opt_sl",
-    "opt_tp1",
-    "opt_tp2",
-    "contracts",
-    "risk_usd",
-    "tp1_hit",
-    "exit_price",
-    "status",
-    "pnl_pct",
-    "notes",
+STEPS = [
+    "اتجاه السوق 1H",
+    "موجة إليوت 3 (15M)",
+    "موجة الذيب (15M)",
+    "سحب السيولة 5M",
+    "CHoCH / MSS 2M",
+    "OB + FVG 2M",
+    "تأكيد الدخول 2M",
 ]
+MINUTES = {"2m": 2, "5m": 5, "15m": 15, "1h": 60}
 
-st.markdown(
+
+def fractals(df, k):
+    """Raw swing points (index, price, 'H'|'L'); each is confirmed k bars later."""
+    h, l = df["High"].to_numpy(), df["Low"].to_numpy()
+    for i in range(k, len(df) - k):
+        if h[i] == h[i - k:i + k + 1].max():
+            yield i, float(h[i]), "H"
+        if l[i] == l[i - k:i + k + 1].min():
+            yield i, float(l[i]), "L"
+
+
+def add_pivot(out, point):
+    """Keep swings alternating: a more extreme same-side point replaces the last."""
+    if out and out[-1][2] == point[2]:
+        better = point[1] >= out[-1][1] if point[2] == "H" else point[1] <= out[-1][1]
+        if better:
+            out[-1] = point
+    else:
+        out.append(point)
+
+
+def causal_fractals(df, k, kind):
+    """Confirmed raw swing points as (confirm_idx, swing_idx, price).
+
+    Unlike alternating pivots built on the full future DataFrame, a confirmed
+    raw fractal is never retroactively overwritten by a later bar.
     """
-    <style>
-    .stApp { background-color: #0b1120 !important; color: #f1f5f9 !important; }
-    .block-container { direction: rtl; text-align: right; padding-top: 1.3rem !important; }
-    h1 { font-size: 1.5rem !important; color: #f8fafc !important; }
-    h2, h3, p, span, label, small, div { color: #e2e8f0; }
-    section[data-testid="stSidebar"] { background-color: #0f172a !important; direction: rtl; text-align: right; }
-    div[data-testid="stMetric"] {
-        background-color: #111a2e !important;
-        border: 1px solid #1e293b !important;
-        padding: 12px 16px;
-        border-radius: 12px;
-    }
-    div[data-testid="stMetricValue"], div[data-testid="stMetricLabel"] { color: #ffffff !important; }
-    button[kind="secondary"], button[data-testid="baseButton-secondary"] {
-        background-color: #1e293b !important; color: #f8fafc !important; border: 1px solid #334155 !important;
-    }
-    [data-baseweb="tab"] { color: #cbd5e1 !important; font-weight: 600; }
-    .opt-card {
-        background: #111a2e;
-        border: 1px solid #1e293b;
-        border-radius: 14px;
-        padding: 14px 16px;
-        margin-bottom: 12px;
-    }
-    .pill-green { background:#059669; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
-    .pill-red { background:#dc2626; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
-    .pill-gold { background:#d97706; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
-    .pill-purple { background:#6d28d9; color:#fff !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
-    .pill-neutral { background:#475569; color:#e2e8f0 !important; padding:3px 9px; border-radius:8px; font-weight:700; font-size:12px; display:inline-block; margin:1px; }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-st.title("⚡ اوبشن كارلوس — CARLOS OPTIONS")
+    out = []
+    for idx, price, side in fractals(df, k):
+        if side == kind:
+            out.append((idx + k, idx, price))
+    return out
 
 
-# ==============================================================================
-# Secrets (GitHub / Alpaca / Telegram)
-# ==============================================================================
-def _get_gh_config() -> tuple[str, str]:
-    try:
-        return str(st.secrets.get("GITHUB_TOKEN", "")).strip(), str(st.secrets.get("GITHUB_REPO", GITHUB_REPO_DEFAULT)).strip()
-    except Exception:
-        return "", GITHUB_REPO_DEFAULT
+def line(a, b, x):
+    return a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0])
 
 
-def _get_alpaca_config() -> tuple[str, str]:
-    try:
-        return str(st.secrets.get("ALPACA_API_KEY", "")).strip(), str(st.secrets.get("ALPACA_SECRET_KEY", "")).strip()
-    except Exception:
-        return "", ""
-
-
-def _get_telegram_config() -> tuple[str, str]:
-    try:
-        return str(st.secrets.get("TELEGRAM_BOT_TOKEN", "")).strip(), str(st.secrets.get("TELEGRAM_CHAT_ID", "")).strip()
-    except Exception:
-        return "", ""
-
-
-def send_telegram_detail(text: str) -> tuple[bool, str]:
-    tok, cid = _get_telegram_config()
-    if not tok or not cid:
-        return False, "مفاتيح TELEGRAM_BOT_TOKEN أو TELEGRAM_CHAT_ID غير موجودة في Secrets."
-    url = f"https://api.telegram.org/bot{tok}/sendMessage"
-    payload = json.dumps({"chat_id": cid, "text": text, "parse_mode": "HTML"}).encode("utf-8")
-    try:
-        req = urllib.request.Request(url, data=payload, method="POST", headers={"Content-Type": "application/json", "User-Agent": "CARLOS-OPTIONS"})
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            if resp.status == 200:
-                return True, "تم إرسال الإشعار التجريبي بنجاح (HTTP 200)!"
-            return False, f"HTTP {resp.status}"
-    except Exception as e:
-        return False, str(e)
-
-
-def send_telegram_message(text: str) -> bool:
-    ok, _ = send_telegram_detail(text)
-    return ok
-
-
-def _gh_read_csv(filename: str) -> tuple[pd.DataFrame | None, str | None]:
-    token, repo = _get_gh_config()
-    if token:
-        url = f"https://api.github.com/repos/{repo}/contents/{filename}"
-        try:
-            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "CARLOS-OPTIONS"})
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            content = base64.b64decode(data["content"]).decode("utf-8-sig")
-            return pd.read_csv(io.StringIO(content)), data.get("sha")
-        except Exception:
-            pass
-    # احتياطي للمستودعات العامة أو القراءة المحلية
-    try:
-        raw_url = f"https://raw.githubusercontent.com/{repo}/main/{filename}?t={int(time.time())}"
-        req_raw = urllib.request.Request(raw_url, headers={"User-Agent": "CARLOS-OPTIONS", "Cache-Control": "no-cache"})
-        with urllib.request.urlopen(req_raw, timeout=8) as resp:
-            raw_txt = resp.read().decode("utf-8-sig")
-        return pd.read_csv(io.StringIO(raw_txt)), None
-    except Exception:
-        pass
-    if os.path.exists(filename):
-        try:
-            return pd.read_csv(filename), None
-        except Exception:
-            pass
-    return None, None
-
-
-def _gh_write_csv(df: pd.DataFrame, filename: str) -> None:
-    token, repo = _get_gh_config()
-    if not token:
-        return
-    url = f"https://api.github.com/repos/{repo}/contents/{filename}"
-    sha = None
-    try:
-        req_get = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "CARLOS-OPTIONS"})
-        with urllib.request.urlopen(req_get, timeout=6) as resp:
-            sha = json.loads(resp.read().decode("utf-8")).get("sha")
-    except Exception:
-        pass
-    csv_b64 = base64.b64encode(df.to_csv(index=False).encode("utf-8-sig")).decode("ascii")
-    payload = {"message": f"Update {filename}", "content": csv_b64, "branch": "main"}
-    if sha:
-        payload["sha"] = sha
-    try:
-        req_put = urllib.request.Request(
-            url, data=json.dumps(payload).encode("utf-8"), method="PUT",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "Content-Type": "application/json", "User-Agent": "CARLOS-OPTIONS"},
-        )
-        urllib.request.urlopen(req_put, timeout=8).close()
-    except Exception:
-        pass
-
-
-# ==============================================================================
-# إدارة سجل عقود الأوبشن
-# ==============================================================================
-def load_option_trades() -> pd.DataFrame:
-    df, _ = _gh_read_csv(OPTIONS_TRADES_FILE)
-    if df is None and os.path.exists(OPTIONS_TRADES_FILE):
-        try:
-            df = pd.read_csv(OPTIONS_TRADES_FILE)
-        except Exception:
-            df = None
-    if df is None:
-        return pd.DataFrame(columns=TRADE_COLUMNS)
-    for col in TRADE_COLUMNS:
-        if col not in df.columns:
-            df[col] = ""
-    str_cols = ("source", "symbol", "opt_type", "contract_symbol", "expiry", "market_align", "open_time", "close_time", "status", "notes")
-    for col in str_cols:
-        df[col] = df[col].fillna("").astype(str)
-    num_cols = ("strike", "delta", "iv_pct", "stock_entry", "stock_sl", "opt_entry", "opt_sl", "opt_tp1", "opt_tp2", "risk_usd", "exit_price", "pnl_pct")
-    for col in num_cols:
-        df[col] = pd.to_numeric(df[col], errors="coerce").astype(float)
-    for col in ("dte", "contracts"):
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
-    df["tp1_hit"] = df["tp1_hit"].astype(str).str.lower().isin(["true", "1", "yes"])
-    df["market_align"] = df["market_align"].replace("", "غير مصنف")
-    return df[TRADE_COLUMNS]
-
-
-def save_option_trades(df: pd.DataFrame) -> None:
-    df.to_csv(OPTIONS_TRADES_FILE, index=False)
-    _gh_write_csv(df, OPTIONS_TRADES_FILE)
-
-
-def add_option_trade(item: dict, init_status: str) -> None:
-    df = load_option_trades()
-    active_same = df[
-        (df["symbol"] == item["symbol"])
-        & (df["opt_type"] == item["opt_type"])
-        & (df["source"] == item["source"])
-        & (df["status"].isin(["نشط", "بانتظار دخول السهم ⏳", "هدف 1 (نصف + BE) 🎯"]))
-    ]
-    if not active_same.empty:
-        return
-    same_setup = df[
-        (df["symbol"] == item["symbol"])
-        & (df["opt_type"] == item["opt_type"])
-        & (df["source"] == item["source"])
-        & (
-            (df["contract_symbol"].astype(str).str.strip() == str(item["contract_symbol"]).strip())
-            | ((df["stock_entry"] - float(item["stock_entry"])).abs() < 0.01)
-        )
-    ]
-    if not same_setup.empty:
-        return
-    cool_h = 48 if "SWING" in str(item["source"]) else 12
-    sl_recent = df[
-        (df["symbol"] == item["symbol"])
-        & (df["opt_type"] == item["opt_type"])
-        & (df["source"] == item["source"])
-        & (df["status"].astype(str).str.contains("وقف", na=False))
-    ]
-    if not sl_recent.empty:
-        sl_dts = pd.to_datetime(sl_recent["close_time"], errors="coerce").dropna()
-        if not sl_dts.empty and (datetime.now() - sl_dts.max()) < timedelta(hours=cool_h):
-            return
-    new_row = {
-        "id": int(time.time() * 1000),
-        "source": item["source"],
-        "symbol": item["symbol"],
-        "opt_type": item["opt_type"],
-        "contract_symbol": item["contract_symbol"],
-        "expiry": item["expiry"],
-        "dte": int(item["dte"]),
-        "strike": float(item["strike"]),
-        "delta": float(item["delta"]),
-        "iv_pct": float(item["iv_pct"]),
-        "market_align": item["market_align"],
-        "open_time": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "close_time": "",
-        "stock_entry": float(item["stock_entry"]),
-        "stock_sl": float(item["stock_sl"]),
-        "opt_entry": float(item["opt_entry"]),
-        "opt_sl": float(item["opt_sl"]),
-        "opt_tp1": float(item["opt_tp1"]),
-        "opt_tp2": float(item["opt_tp2"]),
-        "contracts": int(item["contracts"]),
-        "risk_usd": float(item["risk_usd"]),
-        "tp1_hit": False,
-        "exit_price": np.nan,
-        "status": init_status,
-        "pnl_pct": 0.0,
-        "notes": item.get("spread_note", ""),
-    }
-    df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
-    save_option_trades(df)
-
-
-# ==============================================================================
-# بيانات الأسهم (Alpaca + yfinance) وحساب Black-Scholes Delta & GEX Walls
-# ==============================================================================
-INDEX_YF_MAP = {
-    "SPX": "^SPX",
-    "^SPX": "^SPX",
-    "NDX": "^NDX",
-    "^NDX": "^NDX",
-}
-
-
-def _display_symbol(symbol: str) -> str:
-    s = str(symbol or "").upper().strip()
-    if s in ("^SPX", "SPX"):
-        return "SPX"
-    if s in ("^NDX", "NDX"):
-        return "NDX"
-    return s
-
-
-def _yf_option_ticker(symbol: str) -> str:
-    s = str(symbol or "").upper().strip()
-    return INDEX_YF_MAP.get(s, s)
-
-
-def get_live_stock_price(symbol: str) -> float | None:
-    s = _display_symbol(symbol)
-    is_idx = s in ("SPX", "NDX")
-    key, sec = _get_alpaca_config()
-    if not is_idx and key and sec:
-        try:
-            start_iso = (datetime.utcnow() - timedelta(days=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            url = f"https://data.alpaca.markets/v2/stocks/{s}/bars?timeframe=1Min&start={start_iso}&limit=5&feed=iex&adjustment=raw&sort=desc"
-            req = urllib.request.Request(url, headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": sec, "User-Agent": "CARLOS-OPTIONS"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                bars = json.loads(resp.read().decode("utf-8")).get("bars") or []
-            if bars:
-                return round(float(bars[0]["c"]), 2)
-        except Exception:
-            pass
-    yf_cands = ["^SPX", "^GSPC"] if s == "SPX" else (["^NDX"] if s == "NDX" else [s])
-    for yf_sym in yf_cands:
-        try:
-            df = yf.download(yf_sym, period="5d", interval="15m", progress=False, auto_adjust=False, threads=False, timeout=8)
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            if not df.empty:
-                return round(float(df["Close"].iloc[-1]), 2)
-        except Exception:
+def wolfe_candidates(m15, k=3):
+    """Bullish points 1-4 (point 5 comes later), inside an Elliott wave 2."""
+    low, high = m15["Low"].to_numpy(), m15["High"].to_numpy()
+    out = []
+    piv, seen = [], set()
+    for point in fractals(m15, k):  # in time order, so nothing repaints
+        add_pivot(piv, point)
+        if len(piv) < 4 or piv[-1][2] != "H":
             continue
-    return None
+        p = list(piv[-4:])
+        end = point[0] + k + 1  # bars known when this swing was confirmed
+        p1, p2, p3, p4 = p
+        if p1[2] != "L" or p4[0] in seen:
+            continue
+        falling = p3[1] < p1[1] and p1[1] < p4[1] < p2[1]
+        converging = (p4[1] - p2[1]) / (p4[0] - p2[0]) < (p3[1] - p1[1]) / (p3[0] - p1[0])
+        if not (falling and converging):
+            continue
+        seen.add(p4[0])
+        # Elliott: wave 0 -> wave 1 top, then this structure is wave 2
+        a = max(0, p1[0] - 150)
+        if p1[0] - a < 10:
+            continue
+        top = a + int(np.argmax(high[a:p2[0] + 1]))
+        zero = a + int(np.argmin(low[a:top + 1]))
+        wave0, wave1 = float(low[zero]), float(high[top])
+        if wave1 <= wave0 or top >= p3[0]:
+            continue
+        out.append({"p": p, "known": end - 1, "wave0": wave0, "wave1": wave1})
+    return out
 
 
-def _norm_cdf(x: float) -> float:
-    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+def bar_end(df, tf):
+    return df.index + pd.Timedelta(minutes=MINUTES[tf])
 
 
-def _bs_delta(spot: float, strike: float, t_years: float, iv: float, opt_type: str) -> float:
-    if spot <= 0 or strike <= 0 or t_years <= 0 or iv <= 0:
-        return 0.5 if opt_type == "Call" else -0.5
-    try:
-        d1 = (math.log(spot / strike) + 0.5 * (iv ** 2) * t_years) / (iv * math.sqrt(t_years))
-        return round(_norm_cdf(d1), 2) if opt_type == "Call" else round(_norm_cdf(d1) - 1.0, 2)
-    except Exception:
-        return 0.5 if opt_type == "Call" else -0.5
+def analyze(m15, m5, m2, market, min_rr=1.5, require_ob_fvg=True):
+    """Return every setup found, with how far it progressed (stage 1-7)."""
+    if min(len(m15), len(m5), len(m2)) < 100 or len(market) < 60:
+        return []
+    ema = market["Close"].ewm(span=50, adjust=False).mean()
+    up = (market["Close"] > ema) & (ema > ema.shift(5))
+    up_times = bar_end(market, "1h")
+    end15, end5, end2 = bar_end(m15, "15m"), bar_end(m5, "5m"), bar_end(m2, "2m")
+    low5, close5 = m5["Low"].to_numpy(), m5["Close"].to_numpy()
+    o, h, l, c = (m2[x].to_numpy() for x in ["Open", "High", "Low", "Close"])
 
+    # Strictly causal confirmed fractals (no retroactive replacement)
+    swings5_low = causal_fractals(m5, 3, "L")
+    swings2_high = causal_fractals(m2, 3, "H")
+    results = []
 
-def _bs_gamma(spot: float, strike: float, t_years: float, iv: float) -> float:
-    if spot <= 0 or strike <= 0 or t_years <= 0 or iv <= 0:
-        return 0.0
-    try:
-        sqrt_t = math.sqrt(t_years)
-        d1 = (math.log(spot / strike) + 0.5 * (iv ** 2) * t_years) / (iv * sqrt_t)
-        return (math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)) / (spot * iv * sqrt_t)
-    except Exception:
-        return 0.0
+    for w in wolfe_candidates(m15):
+        p1, p2, p3, p4 = w["p"]
+        t4 = end15[w["known"]]
+        k = up_times.searchsorted(t4, side="right") - 1
+        if k < 50 or not bool(up.iloc[k]):
+            continue
+        s = {"time": t4, "stage": 2, "w": w}
 
-
-@st.cache_data(ttl=120)
-def select_best_option_contract(
-    symbol: str,
-    direction: str,
-    source_name: str,
-    stock_entry: float,
-    stock_sl: float,
-    market_align: str,
-    account_size: float,
-    risk_pct: float,
-    hard_sl_pct: float,
-    tp1_pct: float,
-    tp2_pct: float,
-    max_dte: int = 8,
-) -> dict | None:
-    s = _display_symbol(symbol)
-    yf_sym = _yf_option_ticker(s)
-    if s.endswith("-USD") or "=" in s or (s.startswith("^") and yf_sym not in ("^SPX", "^NDX")):
-        return None
-    spot = get_live_stock_price(s) or stock_entry
-    if not spot or spot <= 0:
-        return None
-
-    opt_type = "Call" if direction == "شراء" else "Put"
-    ref_price = stock_entry if (stock_entry and stock_entry > 0) else spot
-
-    try:
-        tk = yf.Ticker(yf_sym)
-        exps = tk.options
-        if not exps:
-            return None
-        now_dt = datetime.utcnow()
-        exp_cands = []
-        for e in exps:
-            d_dt = datetime.strptime(e, "%Y-%m-%d")
-            dte = (d_dt.date() - now_dt.date()).days
-            if 1 <= dte <= max_dte:
-                exp_cands.append((dte, e, dte))
-        if not exp_cands:
-            for e in exps:
-                d_dt = datetime.strptime(e, "%Y-%m-%d")
-                dte = (d_dt.date() - now_dt.date()).days
-                if dte >= 1:
-                    exp_cands.append((dte, e, dte))
-        if not exp_cands:
-            return None
-        # الأقرب انتهاءً أولاً (يوم/يومين ثم الأسبوعي)
-        exp_cands.sort(key=lambda x: x[0])
-
-        for _, exp_str, dte in exp_cands[:2]:
-            chain = tk.option_chain(exp_str)
-            df_c = chain.calls if opt_type == "Call" else chain.puts
-            if df_c is None or df_c.empty:
+        start5 = m5.index.searchsorted(t4)
+        sweep = None
+        for i in range(start5, min(start5 + 150, len(m5))):
+            x = m15.index.searchsorted(m5.index[i], side="right") - 1
+            if low5[i] <= w["wave0"]:
+                break  # wave 2 broke the start of wave 1
+            if low5[i] >= p3[1] or low5[i] > line(p1, p3, x):
                 continue
-
-            df_c = df_c.copy()
-            df_c["strike"] = pd.to_numeric(df_c["strike"], errors="coerce")
-            df_c = df_c.dropna(subset=["strike"])
-            df_c = df_c[df_c["strike"] > 0]
-            if df_c.empty:
+            s["stage"], s["time"] = 3, end5[i]  # Wolfe point 5 reached
+            # Keep scanning if this sweep is shallower than 0.382 instead of aborting
+            depth = (w["wave1"] - low5[i]) / (w["wave1"] - w["wave0"])
+            if depth < 0.382:
                 continue
+            earlier = [v for conf, j, v in swings5_low if conf < i and j > i - 60]
+            if earlier and low5[i] < earlier[-1] < close5[i]:
+                sweep = i
+                break
 
-            if opt_type == "Put":
-                sub = df_c[df_c["strike"] <= ref_price]
-                if sub.empty:
-                    sub = df_c
-                sub = sub.assign(_dist=(ref_price - sub["strike"]).abs()).sort_values(by=["_dist", "strike"], ascending=[True, False])
+        if sweep is None:
+            results.append(s)
+            continue
+        s.update(stage=4, time=end5[sweep])
+
+        a = m2.index.searchsorted(m5.index[sweep])
+        b = m2.index.searchsorted(end5[sweep])
+        if a >= b:
+            continue
+        bottom = a + int(np.argmin(l[a:b]))
+        stop = float(l[bottom])
+
+        # Strictly causal: swing high formed before bottom AND confirmed before bar i
+        choch = None
+        for i in range(bottom + 1, min(bottom + 60, len(m2))):
+            if l[i] < stop:
+                break
+            before = [v for conf, j, v in swings2_high if j < bottom and conf < i and j > bottom - 80]
+            if before and c[i] > before[-1]:
+                choch = i
+                break
+        if choch is None:
+            results.append(s)
+            continue
+        s.update(stage=5, time=end2[choch])
+
+        if require_ob_fvg:
+            block = next(
+                (j for j in range(choch - 1, max(bottom - 5, 0), -1) if c[j] < o[j]),
+                None,
+            )
+            gap = next(
+                (j for j in range(choch, bottom + 1, -1) if l[j] > h[j - 2]),
+                None,
+            )
+            if block is None or gap is None:
+                results.append(s)
+                continue
+            zone_low = float(l[block])
+            zone_high = float(max(h[block], l[gap]))
+            s.update(stage=6, zone=(zone_low, zone_high))
+
+            for i in range(max(choch, gap) + 1, min(choch + 60, len(m2))):
+                if l[i] < stop:
+                    s["stage"] = 0  # failed
+                    break
+                if l[i] <= zone_high and c[i] > o[i] and c[i] > zone_low:
+                    x = m15.index.searchsorted(m2.index[i], side="right") - 1
+                    target = float(line(p1, p4, x))
+                    entry = float(c[i])
+                    if target > entry > stop and (target - entry) / (entry - stop) >= min_rr:
+                        s.update(
+                            stage=7,
+                            time=end2[i],
+                            i=i,
+                            entry=entry,
+                            stop=stop,
+                            target=target,
+                        )
+                    else:
+                        s["stage"] = 0
+                    break
+        else:
+            # Relaxed 6/7 mode: enter immediately on CHoCH candle close
+            x = m15.index.searchsorted(m2.index[choch], side="right") - 1
+            target = float(line(p1, p4, x))
+            entry = float(c[choch])
+            if target > entry > stop and (target - entry) / (entry - stop) >= min_rr:
+                s.update(
+                    stage=7,
+                    time=end2[choch],
+                    i=choch,
+                    entry=entry,
+                    stop=stop,
+                    target=target,
+                )
             else:
-                sub = df_c[df_c["strike"] >= ref_price]
-                if sub.empty:
-                    sub = df_c
-                sub = sub.assign(_dist=(sub["strike"] - ref_price).abs()).sort_values(by=["_dist", "strike"], ascending=[True, True])
+                s["stage"] = 0
 
-            row = sub.iloc[0]
-            strike = float(row["strike"])
-            bid = float(row.get("bid") or 0)
-            ask = float(row.get("ask") or 0)
-            last_p = float(row.get("lastPrice") or 0)
-            mid = round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else round(last_p, 2)
-            if mid <= 0:
-                mid = 0.05
-
-            opt_sl = round(mid * (1.0 - hard_sl_pct / 100.0), 2)
-            opt_tp1 = round(mid * (1.0 + tp1_pct / 100.0), 2)
-            opt_tp2 = round(mid * (1.0 + tp2_pct / 100.0), 2)
-            risk_per_contract = max((mid - opt_sl) * 100.0, 1.0)
-            max_risk_usd = account_size * (risk_pct / 100.0)
-            contracts = max(1, int(math.floor(max_risk_usd / risk_per_contract)))
-            actual_risk = round(contracts * risk_per_contract, 2)
-
-            return {
-                "source": source_name,
-                "symbol": s,
-                "spot": spot,
-                "opt_type": opt_type,
-                "contract_symbol": str(row.get("contractSymbol", "")),
-                "expiry": exp_str,
-                "dte": dte,
-                "strike": strike,
-                "delta": 0.0,
-                "iv_pct": 0.0,
-                "market_align": market_align,
-                "stock_entry": stock_entry,
-                "stock_sl": stock_sl,
-                "opt_entry": mid,
-                "opt_sl": opt_sl,
-                "opt_tp1": opt_tp1,
-                "opt_tp2": opt_tp2,
-                "contracts": contracts,
-                "risk_usd": actual_risk,
-                "spread_note": "",
-            }
-        return None
-    except Exception:
-        return None
+        if s["stage"]:
+            results.append(s)
+    return results
 
 
-# ==============================================================================
-# جلب الفرص تلقائياً من الشاشتين (TERMINAL + SWING)
-# ==============================================================================
-def load_upstream_signals(min_terminal_score: int, min_swing_score: int) -> tuple[list[dict], str]:
-    signals = []
-    # 1. CARLOS TERMINAL
-    df_u, _ = _gh_read_csv(UNICORN_TRADES_FILE)
-    u_tot, u_act = 0, 0
-    if df_u is not None and not df_u.empty:
-        u_tot = len(df_u)
-        df_u["status"] = df_u.get("status", "").astype(str).str.strip()
-        df_u["score"] = pd.to_numeric(df_u.get("score", 0), errors="coerce").fillna(0).astype(int)
-        sub_u = df_u[
-            (df_u["status"].isin(["نشطة", "بانتظار الدخول ⏳"]))
-            & (df_u["score"] >= min_terminal_score)
-        ]
-        u_act = len(sub_u)
-        for _, r in sub_u.iterrows():
-            sym = _display_symbol(r.get("symbol", ""))
-            if not sym or sym.endswith("-USD") or "=" in sym:
+def backtest(m2, setups, cost_pct=0.05, min_rr=1.5):
+    o, h, l = (m2[x].to_numpy() for x in ["Open", "High", "Low"])
+    trades, free_from = [], 0
+    for s in sorted((x for x in setups if x["stage"] == 7), key=lambda x: x["i"]):
+        k = s["i"] + 1
+        if k >= len(m2) or k < free_from:
+            continue
+        entry = float(o[k])
+        if not (s["stop"] < entry < s["target"]):
+            continue
+        if (s["target"] - entry) / (entry - s["stop"]) < min_rr:
+            continue
+        for i in range(k, len(m2)):
+            if l[i] <= s["stop"]:
+                price = float(min(o[i], s["stop"]))
+            elif h[i] >= s["target"]:
+                price = float(s["target"])
+            else:
                 continue
-            signals.append({
-                "source": "CARLOS TERMINAL 🫆",
-                "symbol": sym,
-                "direction": str(r.get("direction", "شراء")).strip(),
-                "stock_entry": float(r.get("entry") or 0),
-                "stock_sl": float(r.get("stop_loss") or 0),
-                "market_align": str(r.get("market_align", "غير مصنف")).strip() or "غير مصنف",
-                "is_ready": (str(r.get("status", "")).strip() == "نشطة"),
-                "score_lbl": f"{int(r['score'])}%",
+            gain = price - entry - (entry + price) * cost_pct / 100
+            r_val = round(gain / (entry - s["stop"]), 2)
+            trades.append({
+                "دخول": m2.index[k],
+                "خروج": m2.index[i],
+                "R": r_val,
+                "النتيجة": "ربح" if r_val > 0 else "خسارة",
             })
-
-    # 2. CARLOS SWING
-    df_s, _ = _gh_read_csv(SWING_TRADES_FILE)
-    s_tot, s_act = 0, 0
-    if df_s is not None and not df_s.empty:
-        s_tot = len(df_s)
-        df_s["status"] = df_s.get("status", "").astype(str).str.strip()
-        df_s["score_10"] = pd.to_numeric(df_s.get("score_10", 0), errors="coerce").fillna(0).astype(int)
-        sub_s = df_s[
-            (df_s["status"].isin(["نشطة", "بانتظار الدخول ⏳"]))
-            & (df_s["score_10"] >= min_swing_score)
-        ]
-        s_act = len(sub_s)
-        for _, r in sub_s.iterrows():
-            sym = _display_symbol(r.get("symbol", ""))
-            if not sym:
-                continue
-            signals.append({
-                "source": "CARLOS SWING 💰",
-                "symbol": sym,
-                "direction": str(r.get("direction", "شراء")).strip(),
-                "stock_entry": float(r.get("entry") or 0),
-                "stock_sl": float(r.get("stop_loss") or 0),
-                "market_align": str(r.get("market_align", "غير مصنف")).strip() or "غير مصنف",
-                "is_ready": (str(r.get("status", "")).strip() == "نشطة"),
-                "score_lbl": f"{int(r['score_10'])}/10",
-            })
-    diag = f"TERMINAL: {u_act}/{u_tot} | SWING: {s_act}/{s_tot}"
-    return signals, diag
+            free_from = i + 1
+            break
+    return trades
 
 
-def get_live_option_price(symbol: str, expiry: str, strike: float, opt_type: str, contract_symbol: str) -> float | None:
-    try:
-        ch = yf.Ticker(_yf_option_ticker(symbol)).option_chain(expiry)
-        df = ch.calls if opt_type == "Call" else ch.puts
-        if df is None or df.empty:
-            return None
-        row = df[df["contractSymbol"] == contract_symbol] if contract_symbol else pd.DataFrame()
-        if row.empty:
-            row = df[df["strike"] == strike]
-        if row.empty:
-            return None
-        r = row.iloc[0]
-        bid, ask, last_p = float(r.get("bid") or 0), float(r.get("ask") or 0), float(r.get("lastPrice") or 0)
-        return round((bid + ask) / 2.0, 2) if (bid > 0 and ask > 0) else (round(last_p, 2) if last_p > 0 else None)
-    except Exception:
-        return None
+def portfolio_filter(trades, max_open=5):
+    """Apply a portfolio-wide max concurrent open positions cap."""
+    if not trades or max_open <= 0:
+        return trades
+    ordered = sorted(trades, key=lambda t: t["دخول"])
+    kept, active_exits = [], []
+    for t in ordered:
+        active_exits = [ex for ex in active_exits if ex > t["دخول"]]
+        if len(active_exits) < max_open:
+            kept.append(t)
+            active_exits.append(t["خروج"])
+    return kept
 
 
-def update_option_trades() -> pd.DataFrame:
-    df = load_option_trades()
-    if df.empty:
-        return df
-    active_mask = df["status"].isin(["نشط", "بانتظار دخول السهم ⏳", "هدف 1 (نصف + BE) 🎯"])
-    if not active_mask.any():
-        return df
-
-    changed = False
-    for idx in df[active_mask].index.tolist():
-        sym = str(df.at[idx, "symbol"])
-        opt_type = str(df.at[idx, "opt_type"])
-        exp = str(df.at[idx, "expiry"])
-        strike = float(df.at[idx, "strike"])
-        csym = str(df.at[idx, "contract_symbol"])
-        st_entry = float(df.at[idx, "stock_entry"])
-        st_sl = float(df.at[idx, "stock_sl"])
-        op_entry = float(df.at[idx, "opt_entry"])
-        op_sl = float(df.at[idx, "opt_sl"])
-        op_tp1 = float(df.at[idx, "opt_tp1"])
-        op_tp2 = float(df.at[idx, "opt_tp2"])
-        tp1_done = bool(df.at[idx, "tp1_hit"])
-        curr_st = str(df.at[idx, "status"])
-
-        spot = get_live_stock_price(sym)
-        if curr_st == "بانتظار دخول السهم ⏳" and spot and st_entry > 0:
-            if (opt_type == "Call" and spot <= st_entry) or (opt_type == "Put" and spot >= st_entry):
-                curr_st = "نشط"
-                df.at[idx, "status"] = "نشط"
-                changed = True
-
-        if curr_st in ("نشط", "هدف 1 (نصف + BE) 🎯"):
-            # فحص وقف السهم الأساسي أولاً
-            stock_sl_hit = False
-            if spot and st_sl > 0:
-                if (opt_type == "Call" and spot <= st_sl) or (opt_type == "Put" and spot >= st_sl):
-                    stock_sl_hit = True
-
-            cur_opt_p = get_live_option_price(sym, exp, strike, opt_type, csym)
-            if cur_opt_p is None:
-                continue
-
-            eff_sl = op_entry if tp1_done else op_sl
-            if stock_sl_hit or cur_opt_p <= eff_sl:
-                pnl = ((cur_opt_p - op_entry) / max(op_entry, 0.01)) * 100.0
-                if tp1_done:
-                    pnl = 0.5 * ((op_tp1 - op_entry) / op_entry) * 100.0 + 0.5 * pnl
-                df.at[idx, "status"] = "إغلاق على الدخول 🟡" if tp1_done else "وقف خسارة ❌"
-                df.at[idx, "exit_price"] = cur_opt_p
-                df.at[idx, "pnl_pct"] = round(pnl, 2)
-                df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                changed = True
-                continue
-
-            if not tp1_done and cur_opt_p >= op_tp1:
-                df.at[idx, "tp1_hit"] = True
-                df.at[idx, "status"] = "هدف 1 (نصف + BE) 🎯"
-                df.at[idx, "pnl_pct"] = round(0.5 * ((op_tp1 - op_entry) / op_entry) * 100.0, 2)
-                changed = True
-
-            if cur_opt_p >= op_tp2:
-                pnl = 0.5 * ((op_tp1 - op_entry) / op_entry) * 100.0 + 0.5 * ((op_tp2 - op_entry) / op_entry) * 100.0
-                df.at[idx, "status"] = "هدف 2 ✅"
-                df.at[idx, "exit_price"] = op_tp2
-                df.at[idx, "pnl_pct"] = round(pnl, 2)
-                df.at[idx, "close_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
-                changed = True
-    if changed:
-        save_option_trades(df)
+def _to_utc(df):
+    if df.index.tz is None:
+        df = df.copy()
+        df.index = df.index.tz_localize("UTC")
+    else:
+        df = df.copy()
+        df.index = df.index.tz_convert("UTC")
     return df
 
 
-# ==============================================================================
-# الشريط الجانبي
-# ==============================================================================
-with st.sidebar:
-    st.header("⚙️ إعدادات اوبشن كارلوس ⚡️")
-    min_term_sc = st.slider("حد تقييم CARLOS TERMINAL (%)", 65, 95, 70, step=5)
-    min_sw_sc = st.slider("حد تقييم CARLOS SWING (من 10)", 6, 10, 6, step=1)
-    account_size = st.number_input("رأس المال ($)", min_value=500.0, value=10000.0, step=500.0)
-    risk_pct = st.slider("نسبة المخاطرة للعقد (%)", 0.5, 2.0, 1.0, step=0.25)
-    hard_sl_pct = st.slider("وقف حماية العقد (%)", 20, 50, 35, step=5)
-    tp1_pct = st.slider("هدف 1 للعقد (+%)", 25, 80, 45, step=5)
-    tp2_pct = st.slider("هدف 2 للعقد (+%)", 60, 150, 90, step=10)
-    max_dte = st.slider("أقصى مدة انتهاء للعقد (أيام)", 1, 30, 8, step=1)
-    exclude_counter_trend = st.checkbox("استبعاد الفرص عكس اتجاه السوق 🔴", value=True)
-    auto_log = st.checkbox("تسجيل العقود المقترحة تلقائياً", value=True)
-    tg_alerts = st.checkbox("تنبيهات تيليجرام للفرص الجاهزة", value=True)
-    if st.button("📩 اختبار إشعار تيليجرام", use_container_width=True):
-        ok, detail = send_telegram_detail("⚡ <b>اوبشن كارلوس — اختبار ناجح!</b>\nتم ربط شاشة عقود الأوبشن ببوت التلغرام.")
-        st.success(detail) if ok else st.error(detail)
-    _tok, _ = _get_gh_config()
-    st.caption("🟢 GitHub مفعّل" if _tok else "🟡 GitHub مؤقت")
-    run_scan = st.button("🔍 تحديث وجلب عقود الأوبشن الآن", type="primary", use_container_width=True)
+@st.cache_data(ttl=300, show_spinner="جاري تحميل الأسعار...")
+def load_all(symbols, interval):
+    import yfinance as yf
 
-
-# ==============================================================================
-# التشغيل والتبويبات الثلاثة
-# ==============================================================================
-trades_df = update_option_trades()
-
-if run_scan or "co_contracts" not in st.session_state:
-    with st.spinner("⚡ جاري قراءة فرص الشاشتين واختيار أفضل عقود الأوبشن بأقرب سترايك وانتهاء..."):
-        raw_sigs, up_diag = load_upstream_signals(min_term_sc, min_sw_sc)
-        skipped_counter = 0
-        up_sigs = []
-        for s in raw_sigs:
-            if exclude_counter_trend and "عكس الاتجاه" in str(s.get("market_align", "")):
-                skipped_counter += 1
-                continue
-            up_sigs.append(s)
-        contracts_out = []
-        no_chain_syms = []
-        if up_sigs:
-            with ThreadPoolExecutor(max_workers=6) as ex:
-                futs = [
-                    ex.submit(
-                        select_best_option_contract,
-                        s["symbol"], s["direction"], s["source"], s["stock_entry"], s["stock_sl"],
-                        s["market_align"], account_size, risk_pct, hard_sl_pct, tp1_pct, tp2_pct,
-                        max_dte,
-                    )
-                    for s in up_sigs
-                ]
-                for sig, fut in zip(up_sigs, futs):
-                    res = fut.result()
-                    if res:
-                        res["is_ready"] = sig["is_ready"]
-                        res["score_lbl"] = sig["score_lbl"]
-                        contracts_out.append(res)
-                    else:
-                        no_chain_syms.append(sig["symbol"])
-
-        if auto_log:
-            for c in contracts_out:
-                add_option_trade(c, "نشط" if c["is_ready"] else "بانتظار دخول السهم ⏳")
-
-        if tg_alerts and _get_telegram_config()[0]:
-            sent = st.session_state.setdefault("co_tg_sent", set())
-            for c in contracts_out:
-                if c["is_ready"]:
-                    k = f"{c['contract_symbol']}|{c['source']}"
-                    if k not in sent:
-                        msg = (
-                            f"⚡ <b>اوبشن كارلوس — {c['symbol']} ({c['opt_type']})</b>\n"
-                            f"🔗 المصدر: {c['source']} ({c['score_lbl']}) | {c['market_align']}\n"
-                            f"📄 العقد: <code>{c['strike']} {c['opt_type']}</code> | انتهاء <b>{c['expiry']}</b> ({c['dte']} يوم)\n"
-                            f"💵 سعر العقد: <code>${c['opt_entry']}</code>\n"
-                            f"🛑 وقف العقد: <code>${c['opt_sl']}</code> (أو وقف السهم <code>${c['stock_sl']}</code>)\n"
-                            f"✅ هدف 1: <code>${c['opt_tp1']}</code> | هدف 2: <code>${c['opt_tp2']}</code>\n"
-                            f"📦 الحجم: <b>{c['contracts']} عقد</b> (مخاطرة ${c['risk_usd']})"
-                        )
-                        if send_telegram_message(msg):
-                            sent.add(k)
-
-        st.session_state["co_up_count"] = len(raw_sigs)
-        st.session_state["co_up_diag"] = up_diag
-        st.session_state["co_skipped_counter"] = skipped_counter
-        st.session_state["co_no_chain"] = no_chain_syms
-        st.session_state["co_up_syms"] = [f"{s['symbol']} ({s['direction']})" for s in up_sigs]
-        st.session_state["co_contracts"] = contracts_out
-        st.session_state["co_last_update"] = datetime.now().strftime("%H:%M:%S")
-
-contracts_list = st.session_state.get("co_contracts", [])
-
-tab1, tab2, tab3 = st.tabs([
-    "1️⃣ العقود المقترحة",
-    "2️⃣ سجل العقود والتتبع",
-    "3️⃣ الإحصائيات (بنمط كارلوس)",
-])
-
-with tab1:
-    if st.button("🔄 تحديث وجلب عقود الأوبشن الآن", key="top_opt_refresh", use_container_width=True):
-        st.cache_data.clear()
-        st.session_state.pop("co_contracts", None)
-        st.rerun()
-
-    # فحص يدوي سريع لأي سهم أو مؤشر
-    with st.expander("🔎 فحص عقد يدوي (سهم أو مؤشر SPX / NDX)"):
-        mc1, mc2, mc3, mc4 = st.columns([2, 1, 1, 1])
-        m_sym = _display_symbol(mc1.text_input("الرمز (مثل NVDA, SPX, NDX, SPY, QQQ)", value="NVDA"))
-        m_dir = mc2.selectbox("الاتجاه", ["شراء", "بيع"])
-        m_style = mc3.selectbox("الأسلوب", ["CARLOS TERMINAL 🫆", "CARLOS SWING 💰"])
-        if mc4.button("جلب العقد", use_container_width=True):
-            sp = get_live_stock_price(m_sym) or 100.0
-            sl_est = round(sp * (0.98 if m_dir == "شراء" else 1.02), 2)
-            man_res = select_best_option_contract(
-                m_sym, m_dir, m_style, sp, sl_est, "يدوي",
-                account_size, risk_pct, hard_sl_pct, tp1_pct, tp2_pct, max_dte,
-            )
-            if man_res:
-                man_res["is_ready"] = True
-                man_res["score_lbl"] = "يدوي"
-                st.session_state["co_manual_pick"] = man_res
+    if not symbols:
+        return {}
+    raw = yf.download(
+        list(symbols),
+        period="60d",
+        interval=interval,
+        group_by="ticker",
+        auto_adjust=True,
+        progress=False,
+    )
+    if raw is None or raw.empty:
+        return {}
+    now = pd.Timestamp.now(tz="UTC")
+    out = {}
+    is_multi = isinstance(raw.columns, pd.MultiIndex)
+    for s in symbols:
+        try:
+            if is_multi:
+                if s not in raw.columns.get_level_values(0):
+                    continue
+                df = raw[s].dropna()
             else:
-                st.warning(f"لم يُعثر على عقد لـ {m_sym} لهذا السهم في السلسلة الحالية.")
+                if len(symbols) != 1:
+                    continue
+                df = raw.dropna()
+            if df.empty or not all(col in df.columns for col in ("Open", "High", "Low", "Close")):
+                continue
+            df = _to_utc(df)
+            df = df[bar_end(df, interval) <= now]  # closed candles only
+            if not df.empty:
+                out[s] = df
+        except Exception:
+            continue
+    return out
 
-    if "co_manual_pick" in st.session_state:
-        contracts_display = [st.session_state["co_manual_pick"]] + contracts_list
-    else:
-        contracts_display = contracts_list
 
-    up_cnt = st.session_state.get("co_up_count", 0)
-    up_syms = st.session_state.get("co_up_syms", [])
-    sk_cnt = st.session_state.get("co_skipped_counter", 0)
-    nc_syms = st.session_state.get("co_no_chain", [])
-    up_diag = st.session_state.get("co_up_diag", "")
-    diag_parts = [f"📡 الفرص المسحوبة من الشاشتين: **{up_cnt}**" + (f" ({up_diag})" if up_diag else "")]
-    if sk_cnt:
-        diag_parts.append(f"مستبعدة عكس الاتجاه 🔴: **{sk_cnt}**")
-    if up_syms:
-        diag_parts.append(f"المؤهلة: {', '.join(up_syms[:10])}")
-    if nc_syms:
-        diag_parts.append(f"بدون سلسلة أوبشن: {', '.join(nc_syms[:6])}")
-    st.caption(" | ".join(diag_parts))
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("العقود المقترحة", len(contracts_display))
-    c2.metric("Call / Put", f"{sum(1 for c in contracts_display if c['opt_type']=='Call')} 🟢 / {sum(1 for c in contracts_display if c['opt_type']=='Put')} 🔴")
-    c3.metric("جاهزة للتنفيذ الآن", sum(1 for c in contracts_display if c.get("is_ready")))
-    c4.metric("آخر تحديث", st.session_state.get("co_last_update", "-"))
+def badge(text, color):
+    return (
+        "<span style='display:inline-block;padding:3px 10px;border-radius:8px;"
+        f"color:white;margin-left:6px;font-size:14px;background:{color}'>{text}</span>"
+    )
 
-    if not contracts_display:
-        st.info("لا توجد فرص أسهم نشطة في الشاشتين حالياً — يمكنك استخدام الفحص اليدوي أعلاه.")
-    else:
-        for idx_c, c in enumerate(contracts_display):
-            type_pill = "<span class='pill-green'>CALL 🟢</span>" if c["opt_type"] == "Call" else "<span class='pill-red'>PUT 🔴</span>"
-            ready_pill = "<span class='pill-purple'>🚀 السهم جاهز الآن</span>" if c.get("is_ready") else "<span class='pill-gold'>⏳ بانتظار دخول السهم</span>"
-            st.markdown(
-                f"<div class='opt-card' style='border-color:{'#10b981' if c.get('is_ready') else '#334155'};'>"
-                f"<div style='display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:6px;'>"
-                f"<strong style='font-size:1.08rem;'>{c['symbol']} (${c['spot']}) — سترايك {c['strike']} | {c['expiry']} ({c['dte']} يوم)</strong>"
-                f"<div>{type_pill} {ready_pill} <span class='pill-neutral'>{c['source']} ({c['score_lbl']})</span></div></div>"
-                f"<div style='font-size:0.9rem; color:#cbd5e1; line-height:1.8;'>"
-                f"<b>العقد:</b> <code>{c['contract_symbol']}</code> | <b>دخول السهم:</b> <code>${c['stock_entry']}</code><br>"
-                f"<b>دخول العقد:</b> <code>${c['opt_entry']}</code> | <b>وقف العقد:</b> <code>${c['opt_sl']}</code> (أو وقف السهم ${c['stock_sl']}) | "
-                f"<b>هدف 1 (50%+BE):</b> <code>${c['opt_tp1']}</code> | <b>هدف 2:</b> <code>${c['opt_tp2']}</code><br>"
-                f"<b>الحجم المقترح:</b> <b>{c['contracts']} عقد</b> (مخاطرة ${c['risk_usd']}) | <b>السوق:</b> {c['market_align']}"
-                f"</div></div>",
-                unsafe_allow_html=True,
+
+def status(x, m2):
+    """What to do with a completed setup right now."""
+    after = m2.iloc[x["i"] + 1:]
+    price = float(m2["Close"].iloc[-1])
+    hit_stop = np.flatnonzero((after["Low"] <= x["stop"]).to_numpy())
+    hit_target = np.flatnonzero((after["High"] >= x["target"]).to_numpy())
+    if len(hit_stop) and (not len(hit_target) or hit_stop[0] <= hit_target[0]):
+        return "ضرب الوقف", "#dc2626", False
+    if len(hit_target):
+        return "تحقق الهدف", "#059669", False
+    if price - x["entry"] > 0.5 * (x["entry"] - x["stop"]):
+        return "فات الدخول، لا تلاحقه", "#475569", False
+    return "صالحة للمتابعة", "#059669", True
+
+
+def card(s, x, m15, m2, capital, risk):
+    price = float(m2["Close"].iloc[-1])
+    done = x["stage"] == 7
+    with st.container(border=True):
+        if done:
+            label, color, _ = status(x, m2)
+            tags = badge("شراء BUY 🟢", "#059669") + badge(label, color)
+        else:
+            tags = badge(f"قيد التكوين {x['stage']}/7", "#d97706")
+            tags += badge("ليست إشارة دخول", "#475569")
+        when = x["time"].tz_convert("Asia/Riyadh")
+        lines = [f"<b>السعر الحالي:</b> {price:.2f}"]
+        if done:
+            dist = x["entry"] - x["stop"]
+            qty = int(min(capital * risk / 100 / dist, capital / x["entry"])) if dist > 0 else 0
+            rr = (x["target"] - x["entry"]) / dist if dist > 0 else 0.0
+            lines += [
+                f"<b>إغلاق إشارة الدخول:</b> {x['entry']:.2f}",
+                f"<b>وقف الخسارة:</b> {x['stop']:.2f} (يبعد {dist / x['entry']:.2%})",
+                f"<b>الهدف (EPA 1-4):</b> {x['target']:.2f}",
+                f"<b>العائد/المخاطرة:</b> {rr:.2f} | <b>الكمية:</b> {qty} سهم",
+            ]
+        lines.append(f"<small>آخر تقدم: {when:%m-%d %H:%M} بتوقيت الرياض</small>")
+        st.markdown(
+            "<div dir='rtl' style='text-align:right;line-height:2'>"
+            f"<h3 style='margin:0'>{s}</h3>{tags}<br>"
+            + "<br>".join(lines)
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+        st.progress(x["stage"] / 7)
+        with st.expander(f"الشروط: {x['stage']} من 7"):
+            st.write(
+                "  \n".join(
+                    ("✅ " if n < x["stage"] else "⬜ ") + name
+                    for n, name in enumerate(STEPS)
+                )
             )
+        code = app.TV_CODES.get(s, s)
+        st.link_button(
+            "📈 افتح في TradingView",
+            f"https://www.tradingview.com/chart/?symbol={code}&interval=15",
+        )
+        if st.toggle("اعرض الشارت مع الوقف والهدف", key=f"c_{s}"):
+            p = x["w"]["p"]
+            levels = (
+                {"stop": x["stop"], "target": x["target"]}
+                if done
+                else {"stop": np.nan, "target": np.nan}
+            )
+            components.html(
+                app.lines_chart(m15, {"used": p, "price": price, **levels}),
+                height=420,
+            )
+            st.caption("الأرقام 0 إلى 3 هي نقاط الذيب 1 إلى 4.")
 
-with tab2:
-    if trades_df.empty:
-        st.info("لا توجد عقود مسجلة في سجل اوبشن كارلوس بعد.")
+
+def main():
+    st.set_page_config(page_title="ماسح موجات الذيب", layout="wide")
+    st.title("🐺 ماسح موجات الذيب (شراء فقط)")
+    default = ",".join(
+        s for s in app.DEFAULT_SYMBOLS.split(",") if s not in ("SPX", "NDX")
+    )
+    text = st.sidebar.text_area("الشركات", default)
+    cost = st.sidebar.number_input("تكلفة كل تنفيذ %", 0.0, 1.0, 0.05, 0.01)
+    capital = st.sidebar.number_input("رأس المال ($)", 100.0, value=10000.0, step=500.0)
+    risk = st.sidebar.slider("المخاطرة لكل صفقة %", 0.25, 3.0, 0.25, 0.25)
+    min_rr = st.sidebar.slider("أقل عائد/مخاطرة (Min R:R)", 1.0, 4.0, 1.5, 0.25)
+    max_open = st.sidebar.slider("أقصى صفقات مفتوحة معاً", 1, 20, 5, 1)
+    require_ob_fvg = st.sidebar.toggle("تفعيل شرط OB + FVG (2M)", value=True)
+    min_stage = st.sidebar.slider("اعرض من وصل على الأقل إلى شرط", 2, 7, 4)
+
+    symbols = tuple(dict.fromkeys(x.strip().upper() for x in text.split(",") if x.strip()))
+    if st.button("🔄 تحديث"):
+        st.cache_data.clear()
+
+    market = load_all(("SPY",), "1h").get("SPY")
+    frames = {tf: load_all(symbols, tf) for tf in ("15m", "5m", "2m")}
+    if market is None or market.empty:
+        st.error("تعذر جلب بيانات السوق، حاول بعد دقيقة.")
+        return
+    ema = market["Close"].ewm(span=50, adjust=False).mean()
+    if not (market["Close"].iloc[-1] > ema.iloc[-1] > ema.iloc[-6]):
+        st.warning("اتجاه السوق (SPY على 1H) غير صاعد الآن: لا دخول جديد.")
+
+    found, trades, loaded = [], [], 0
+    for s in symbols:
+        if any(s not in frames[tf] or frames[tf][s].empty for tf in frames):
+            continue
+        loaded += 1
+        m15, m5, m2 = (frames[tf][s] for tf in ("15m", "5m", "2m"))
+        setups = analyze(
+            m15, m5, m2, market, min_rr=min_rr, require_ob_fvg=require_ob_fvg
+        )
+        trades += [
+            {"الشركة": s, **t}
+            for t in backtest(m2, setups, cost_pct=cost, min_rr=min_rr)
+        ]
+        last_days = sorted(set(m2.index.date))[-2:]
+        recent = [x for x in setups if x["time"].date() in last_days]
+        if recent:
+            found.append((s, max(recent, key=lambda x: (x["stage"], x["time"]))))
+
+    trades = portfolio_filter(trades, max_open=max_open)
+    ready = [x for x in found if x[1]["stage"] == 7]
+    near = [x for x in found if 4 <= x[1]["stage"] < 7]
+    a, b, c = st.columns(3)
+    a.metric("تم فحصها", loaded)
+    b.metric("مكتملة", len(ready))
+    c.metric("قريبة", len(near))
+    if not found:
+        st.info("لا توجد نماذج في آخر يومي تداول. هذا طبيعي مع الشروط الصارمة.")
+
+    for s, x in sorted(found, key=lambda v: (-v[1]["stage"], v[0])):
+        if x["stage"] >= min_stage:
+            card(s, x, frames["15m"][s], frames["2m"][s], capital, risk)
+
+    st.subheader("الاختبار التاريخي (آخر 60 يوماً)")
+    if not trades:
+        st.write("لا توجد صفقات مغلقة.")
     else:
-        st.dataframe(trades_df.sort_values(by="id", ascending=False), use_container_width=True, hide_index=True)
+        t = pd.DataFrame(trades).sort_values("دخول")
+        net_r = t["R"].sum()
+        equity = t["R"].cumsum()
+        max_dd = float((equity - equity.cummax()).min())
+        loss = -t.loc[t["R"] <= 0, "R"].sum()
+        pf = f"{t.loc[t['R'] > 0, 'R'].sum() / loss:.2f}" if loss else "—"
+        a, b, c, d, e = st.columns(5)
+        a.metric("الصفقات", len(t))
+        b.metric("نسبة النجاح", f"{(t['R'] > 0).mean():.0%}")
+        c.metric("صافي R", f"{net_r:+.2f}R")
+        d.metric("عامل الربح", pf)
+        e.metric("أقصى تراجع", f"{max_dd:.2f}R")
+        st.dataframe(t, hide_index=True)
+    st.caption(
+        "أقل من 30 صفقة لا يُحكم عليها. الباكتيست يدخل بسعر افتتاح الشمعة التالية مع "
+        "حساب العمولة وسقف الصفقات المفتوحة. أسعار Yahoo قد تتأخر. ليست توصية."
+    )
 
-def _build_opt_breakdown(df_closed: pd.DataFrame, col: str, title: str) -> pd.DataFrame:
-    if df_closed.empty:
-        return pd.DataFrame(columns=[title, "المغلقة", "الرابحة", "نسبة النجاح", "صافي العائد"])
-    rows = []
-    for k, grp in df_closed.groupby(col, dropna=False):
-        lbl = str(k).strip() or "غير مصنف"
-        tot = len(grp)
-        wins = int((grp["pnl_pct"] > 0).sum())
-        wr = (wins / tot * 100.0) if tot > 0 else 0.0
-        pnl = float(grp["pnl_pct"].sum())
-        rows.append({title: lbl, "المغلقة": tot, "الرابحة": wins, "نسبة النجاح": f"{wr:.1f}%", "صافي العائد": f"{pnl:+.2f}%"})
-    return pd.DataFrame(rows).sort_values(by="المغلقة", ascending=False)
 
-with tab3:
-    if trades_df.empty:
-        st.info("لا توجد بيانات كافية للإحصائيات بعد.")
-    else:
-        trades_df["open_dt"] = pd.to_datetime(trades_df["open_time"], errors="coerce")
-        week_df = trades_df[trades_df["open_dt"] >= (datetime.now() - timedelta(days=7))].copy()
-        non_closed = {"نشط", "بانتظار دخول السهم ⏳", "ملغاة ⚪", "هدف 1 (نصف + BE) 🎯"}
-        closed_w = week_df[~week_df["status"].isin(non_closed)].copy()
-        wins_w = closed_w[closed_w["pnl_pct"] > 0]
-        win_rate = (len(wins_w) / len(closed_w) * 100.0) if len(closed_w) > 0 else 0.0
-        total_pnl = float(closed_w["pnl_pct"].sum()) if len(closed_w) > 0 else 0.0
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("عقود الأسبوع", len(week_df))
-        m2.metric("العقود المغلقة الفعلية", len(closed_w))
-        m3.metric("نسبة النجاح (Win Rate)", f"{win_rate:.1f}%")
-        m4.metric("صافي العائد (%)", f"{total_pnl:+.2f}%")
-
-        if not closed_w.empty:
-            c_a, c_b = st.columns(2)
-            with c_a:
-                st.subheader("📈 Call مقابل Put")
-                st.dataframe(_build_opt_breakdown(closed_w, "opt_type", "نوع العقد"), use_container_width=True, hide_index=True)
-            with c_b:
-                st.subheader("🔗 TERMINAL مقابل SWING")
-                st.dataframe(_build_opt_breakdown(closed_w, "source", "المصدر"), use_container_width=True, hide_index=True)
-            st.subheader("🧭 مع اتجاه السوق vs عكس الاتجاه")
-            st.dataframe(_build_opt_breakdown(closed_w, "market_align", "التوافق مع السوق"), use_container_width=True, hide_index=True)
+if __name__ == "__main__":
+    main()
