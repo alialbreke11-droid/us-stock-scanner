@@ -21,6 +21,23 @@ STEPS = [
 ]
 MINUTES = {"2m": 2, "5m": 5, "15m": 15, "1h": 60}
 
+DEFAULT_SYMBOLS = (
+    "SPX,NDX,SPY,QQQ,NVDA,AAPL,TSLA,MSFT,AMZN,META,GOOGL,CRWD,RDDT,XOM,ARM,"
+    "FSLR,ANET,AVGO,LOW,SBUX,DLTR,CVX,SPCX,ADBE,SNDX,MRVL,KLAC,AEM,ZM,NUE,"
+    "APD,QCOM,SHOP,ABNB,LYFT,SNOW,DOCU,CSCO,INTC"
+)
+# Large US companies outside banking and insurance. NOT Sharia-screened.
+STRONG_UNIVERSE = (
+    "AAPL,MSFT,NVDA,AVGO,AMD,QCOM,TXN,AMAT,LRCX,KLAC,MU,ADI,MRVL,ANET,CSCO,"
+    "ORCL,CRM,ADBE,NOW,INTU,PANW,CRWD,FTNT,SNPS,CDNS,APH,GLW,ACN,IBM,DELL,"
+    "GOOGL,META,AMZN,SHOP,TSLA,"
+    "LLY,JNJ,MRK,ABBV,TMO,ABT,DHR,ISRG,SYK,BSX,REGN,VRTX,AMGN,"
+    "CAT,DE,HON,GE,ETN,EMR,PH,UNP,UPS,"
+    "LIN,APD,SHW,ECL,NUE,FCX,XOM,CVX,COP,SLB,EOG,"
+    "HD,LOW,TJX,NKE,PG,CL"
+)
+
+
 
 def fractals(df, k):
     """Raw swing points (index, price, 'H'|'L'); each is confirmed k bars later."""
@@ -399,9 +416,24 @@ def card(s, x, m15, m2, capital, risk):
 def main():
     st.set_page_config(page_title="ماسح موجات الذيب", layout="wide")
     st.title("🐺 ماسح موجات الذيب (شراء فقط)")
-    default = ",".join(
-        s for s in app.DEFAULT_SYMBOLS.split(",") if s not in ("SPX", "NDX")
+    def_list = [s.strip() for s in DEFAULT_SYMBOLS.split(",") if s.strip() and s.strip() not in ("SPX", "NDX")]
+    str_list = [s.strip() for s in STRONG_UNIVERSE.split(",") if s.strip()]
+    both_list = list(dict.fromkeys(def_list + str_list))
+    choice = st.sidebar.radio(
+        "قائمة الشركات",
+        [
+            f"قائمتي ({len(def_list)})",
+            f"الشركات الكبرى ({len(str_list)})",
+            f"الاثنتان معاً ({len(both_list)})",
+        ],
+        index=0,
     )
+    if choice.startswith("قائمتي"):
+        default = ",".join(def_list)
+    elif choice.startswith("الشركات الكبرى"):
+        default = ",".join(str_list)
+    else:
+        default = ",".join(both_list)
     text = st.sidebar.text_area("الشركات", default)
     cost = st.sidebar.number_input("تكلفة كل تنفيذ %", 0.0, 1.0, 0.05, 0.01)
     capital = st.sidebar.number_input("رأس المال ($)", 100.0, value=10000.0, step=500.0)
