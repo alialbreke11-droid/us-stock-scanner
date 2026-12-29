@@ -1,258 +1,296 @@
-"""Elliott-style wave screener (Streamlit). Simplified, rule-based counting."""
+"""Wolfe-wave screener (buy only): 7 conditions across 1h / 15m / 5m / 2m.
+
+Every rule uses only candles that were closed at that moment.
+"""
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
+
+import app  # reuses the symbol list and the chart
+
+STEPS = ["اتجاه السوق 1H", "موجة إليوت 3 (15M)", "موجة الذيب (15M)",
+         "سحب السيولة 5M", "CHoCH / MSS 2M", "OB + FVG 2M", "تأكيد الدخول 2M"]
+MINUTES = {"2m": 2, "5m": 5, "15m": 15, "1h": 60}
 
 
-def zigzag(high, low, pct, confirmed=None):
-    """Confirmed pivots [(index, price, 'H'|'L')]. A pivot needs a pct% reversal."""
-    r = pct / 100
-    pivots, trend = [], 0
-    hi_i = lo_i = 0
-    for i in range(1, len(high)):
-        if trend >= 0 and high[i] > high[hi_i]:
-            hi_i = i
-        if trend <= 0 and low[i] < low[lo_i]:
-            lo_i = i
-        if trend >= 0 and i > hi_i and low[i] <= high[hi_i] * (1 - r):
-            pivots.append((hi_i, high[hi_i], "H"))
-            trend, lo_i = -1, i
-            if confirmed is not None:
-                confirmed.append(i)  # candle that revealed this pivot
-        elif trend <= 0 and i > lo_i and high[i] >= low[lo_i] * (1 + r):
-            pivots.append((lo_i, low[lo_i], "L"))
-            trend, hi_i = 1, i
-            if confirmed is not None:
-                confirmed.append(i)
-    return pivots
+def fractals(df, k):
+    """Raw swing points (index, price, 'H'|'L'); each is known k bars later."""
+    h, l = df["High"].to_numpy(), df["Low"].to_numpy()
+    for i in range(k, len(df) - k):
+        if h[i] == h[i - k:i + k + 1].max():
+            yield i, h[i], "H"
+        if l[i] == l[i - k:i + k + 1].min():
+            yield i, l[i], "L"
 
 
-def count_wave(df, pct, price=None):
-    high, low = df["High"].to_numpy(), df["Low"].to_numpy()
-    if price is None:
-        price = float(df["Close"].iloc[-1])
-    piv = zigzag(high, low, pct)
-    out = {"direction": "غير محدد", "wave": "لا يوجد عد واضح", "price": price,
-           "stop": np.nan, "target": np.nan, "rr": np.nan, "note": "",
-           "pivots": piv, "used": []}
-    if not piv:
-        return out
-
-    d = 1 if piv[-1][2] == "L" else -1  # direction of the running leg
-    out["direction"] = "صاعدة 🟢" if d == 1 else "هابطة 🔴"
-    last = piv[-1][0]
-    after_low, after_high = low[last:].min(), high[last:].max()
-    best, worst = (after_high, after_low) if d == 1 else (after_low, after_high)
-    # multiply by d so that the same rules work for both directions
-    v = [d * p[1] for p in piv]
-
-    found = None
-    if len(piv) >= 5:
-        p0, p1, p2, p3, p4 = v[-5:]
-        w1, w3 = p1 - p0, p3 - p2
-        if p2 > p0 and p3 > p1 and p4 > p1 and p4 < p3 and w3 >= w1:
-            found = ("موجة 5", p1, p4 + w1, 5)
-    if found is None and len(piv) >= 3:
-        p0, p1, p2 = v[-3:]
-        if p0 < p2 < p1:
-            found = ("موجة 3", p0, p2 + 1.618 * (p1 - p0), 3)
-    if found is None:
-        return out
-
-    name, stop_v, target_v, size = found
-    stop, target = d * stop_v, d * target_v
-    out["wave"] = name
-    out["used"] = piv[-size:]
-    if d * (worst - piv[-1][1]) < 0:
-        out["note"] = "كسر بداية الموجة، العد ملغى"
-    elif d * (best - target) >= 0 or d * (price - target) >= 0:
-        out["note"] = "تحقق الهدف"
-    elif d * (price - stop) <= 0 or target <= 0:
-        out["note"] = "العد ملغى"
+def add_pivot(out, point):
+    """Keep swings alternating: a more extreme same-side point replaces the last."""
+    if out and out[-1][2] == point[2]:
+        better = point[1] >= out[-1][1] if point[2] == "H" else point[1] <= out[-1][1]
+        if better:
+            out[-1] = point
     else:
-        out.update(stop=stop, target=target,
-                   rr=d * (target - price) / (d * (price - stop)))
-        broke = d * (price - piv[-2][1]) > 0
-        out["note"] = "مؤكدة (اخترقت القمة/القاع السابق)" if broke else "مبكرة، لم تتأكد"
+        out.append(point)
+
+
+def pivots(df, k):
+    out = []
+    for point in fractals(df, k):
+        add_pivot(out, point)
     return out
 
 
-def backtest(df, pct, cost_pct=0.05, allow_short=False):
-    """Replay history: each setup is judged only on candles known at that time."""
-    o, high, low = (df[k].to_numpy() for k in ["Open", "High", "Low"])
-    confirmed = []
-    zigzag(high, low, pct, confirmed)
-    trades, free_from, still_open = [], 0, 0
-    for k in confirmed:
-        if k < free_from or k + 1 >= len(df):
+def line(a, b, x):
+    return a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0])
+
+
+def wolfe_candidates(m15, k=3):
+    """Bullish points 1-4 (point 5 comes later), inside an Elliott wave 2."""
+    low, high = m15["Low"].to_numpy(), m15["High"].to_numpy()
+    out = []
+    piv, seen = [], set()
+    for point in fractals(m15, k):  # in time order, so nothing repaints
+        add_pivot(piv, point)
+        if len(piv) < 4 or piv[-1][2] != "H":
             continue
-        r = count_wave(df.iloc[:k + 1], pct)
-        if pd.isna(r["stop"]):
+        p = piv[-4:]
+        end = point[0] + k + 1  # bars known when this swing was confirmed
+        p1, p2, p3, p4 = p
+        if p[0][2] != "L" or p4[0] in seen:
             continue
-        d = 1 if r["used"][-1][2] == "L" else -1
-        if d == -1 and not allow_short:
+        falling = p3[1] < p1[1] and p1[1] < p4[1] < p2[1]
+        converging = (p4[1] - p2[1]) / (p4[0] - p2[0]) < (p3[1] - p1[1]) / (p3[0] - p1[0])
+        if not (falling and converging):
             continue
-        stop, target, entry = r["stop"], r["target"], o[k + 1]
-        if d * (entry - stop) <= 0 or d * (target - entry) <= 0:
-            continue  # gapped beyond the stop or the target
-        for i in range(k + 1, len(df)):
-            # conservative: the stop wins if both are inside one candle
-            if d * ((low[i] if d == 1 else high[i]) - stop) <= 0:
-                exit_price = d * min(d * o[i], d * stop)
-            elif d * ((high[i] if d == 1 else low[i]) - target) >= 0:
-                exit_price = target
+        seen.add(p4[0])
+        # Elliott: wave 0 -> wave 1 top, then this structure is wave 2
+        a = max(0, p1[0] - 150)
+        if p1[0] - a < 10:
+            continue
+        top = a + int(np.argmax(high[a:p2[0] + 1]))
+        zero = a + int(np.argmin(low[a:top + 1]))
+        wave0, wave1 = low[zero], high[top]
+        if wave1 <= wave0 or top >= p3[0]:
+            continue
+        out.append({"p": p, "known": end - 1, "wave0": wave0, "wave1": wave1})
+    return out
+
+
+def bar_end(df, tf):
+    return df.index + pd.Timedelta(minutes=MINUTES[tf])
+
+
+def analyze(m15, m5, m2, market):
+    """Return every setup found, with how far it progressed (stage 1-7)."""
+    if min(len(m15), len(m5), len(m2)) < 100 or len(market) < 60:
+        return []
+    ema = market["Close"].ewm(span=50, adjust=False).mean()
+    up = (market["Close"] > ema) & (ema > ema.shift(5))
+    up_times = bar_end(market, "1h")
+    end15, end5, end2 = bar_end(m15, "15m"), bar_end(m5, "5m"), bar_end(m2, "2m")
+    low5, close5 = m5["Low"].to_numpy(), m5["Close"].to_numpy()
+    o, h, l, c = (m2[x].to_numpy() for x in ["Open", "High", "Low", "Close"])
+    swings5 = [x for x in pivots(m5, 3) if x[2] == "L"]
+    swings2 = [x for x in pivots(m2, 3) if x[2] == "H"]
+    results = []
+
+    for w in wolfe_candidates(m15):
+        p1, p2, p3, p4 = w["p"]
+        t4 = end15[w["known"]]
+        k = up_times.searchsorted(t4, side="right") - 1
+        if k < 50 or not up.iloc[k]:
+            continue
+        s = {"time": t4, "stage": 2, "w": w}
+        start5 = m5.index.searchsorted(t4)
+        sweep = None
+        for i in range(start5, min(start5 + 150, len(m5))):
+            x = m15.index.searchsorted(m5.index[i], side="right") - 1
+            if low5[i] <= w["wave0"]:
+                break  # wave 2 broke the start of wave 1
+            if low5[i] >= p3[1] or low5[i] > line(p1, p3, x):
+                continue
+            s["stage"], s["time"] = 3, end5[i]  # Wolfe point 5 reached
+            earlier = [v for j, v, _ in swings5 if j + 3 < i and j > i - 60]
+            if earlier and low5[i] < earlier[-1] < close5[i]:
+                sweep = i
+                break
+        if sweep is None:
+            results.append(s)
+            continue
+        if (w["wave1"] - low5[sweep]) / (w["wave1"] - w["wave0"]) < 0.382:
+            continue  # too shallow to be wave 2
+        s.update(stage=4, time=end5[sweep])
+
+        a = m2.index.searchsorted(m5.index[sweep])
+        b = m2.index.searchsorted(end5[sweep])
+        if a >= b:
+            continue
+        bottom = a + int(np.argmin(l[a:b]))
+        stop = l[bottom]
+        before = [v for j, v, _ in swings2 if j < bottom]
+        if not before:
+            results.append(s)
+            continue
+        choch = None
+        for i in range(bottom + 1, min(bottom + 60, len(m2))):
+            if l[i] < stop:
+                break
+            if c[i] > before[-1]:
+                choch = i
+                break
+        if choch is None:
+            results.append(s)
+            continue
+        s.update(stage=5, time=end2[choch])
+
+        block = next((j for j in range(choch - 1, max(bottom - 5, 0), -1)
+                      if c[j] < o[j]), None)
+        gap = next((j for j in range(choch, bottom + 1, -1) if l[j] > h[j - 2]), None)
+        if block is None or gap is None:
+            results.append(s)
+            continue
+        top = max(h[block], l[gap])
+        s.update(stage=6, zone=(l[block], top))
+
+        for i in range(max(choch, gap) + 1, min(choch + 60, len(m2))):
+            if l[i] < stop:
+                s["stage"] = 0  # failed
+                break
+            if l[i] <= top and c[i] > o[i] and c[i] > l[block]:
+                x = m15.index.searchsorted(m2.index[i], side="right") - 1
+                target = line(p1, p4, x)
+                if target > c[i] > stop:
+                    s.update(stage=7, time=end2[i], i=i, entry=c[i],
+                             stop=stop, target=target)
+                else:
+                    s["stage"] = 0
+                break
+        if s["stage"]:
+            results.append(s)
+    return results
+
+
+def backtest(m2, setups, cost_pct=0.05):
+    o, h, l = (m2[x].to_numpy() for x in ["Open", "High", "Low"])
+    trades, free_from = [], 0
+    for s in sorted((x for x in setups if x["stage"] == 7), key=lambda x: x["i"]):
+        k = s["i"] + 1
+        if k >= len(m2) or k < free_from or not s["stop"] < o[k] < s["target"]:
+            continue
+        entry = o[k]
+        for i in range(k, len(m2)):
+            if l[i] <= s["stop"]:
+                price = min(o[i], s["stop"])
+            elif h[i] >= s["target"]:
+                price = s["target"]
             else:
                 continue
-            gain = d * (exit_price - entry) - (entry + exit_price) * cost_pct / 100
-            dist = abs(entry - stop)
-            trades.append({"دخول": df.index[k + 1], "خروج": df.index[i],
-                           "الموجة": r["wave"], "النوع": "شراء" if d == 1 else "بيع",
-                           "سعر الدخول": round(entry, 2),
-                           "سعر الخروج": round(exit_price, 2),
-                           "R": gain / dist, "stop_frac": dist / entry})
+            gain = price - entry - (entry + price) * cost_pct / 100
+            trades.append({"دخول": m2.index[k], "خروج": m2.index[i],
+                           "R": round(gain / (entry - s["stop"]), 2)})
             free_from = i
             break
-        else:
-            still_open += 1
-            break
-    return trades, still_open
+    return trades
 
 
-def stats(t, risk_pct):
-    """Summary of trades. Return compounds closed trades in exit order, no leverage."""
-    t = t.sort_values("خروج")
-    r = t["R"]
-    frac = np.minimum(risk_pct / 100, t["stop_frac"])
-    equity = np.r_[1.0, np.cumprod(1 + r * frac)]
-    loss = -r[r < 0].sum()
-    return {
-        "الصفقات": len(t),
-        "نسبة النجاح": f"{(r > 0).mean():.0%}",
-        "متوسط الربح (R)": f"{r[r > 0].mean():.2f}" if (r > 0).any() else "—",
-        "متوسط الخسارة (R)": f"{r[r <= 0].mean():.2f}" if (r <= 0).any() else "—",
-        "التوقع لكل صفقة (R)": f"{r.mean():.2f}",
-        "عامل الربح": f"{r[r > 0].sum() / loss:.2f}" if loss else "—",
-        "العائد": f"{equity[-1] - 1:.1%}",
-        "أقصى تراجع": f"{(equity / np.maximum.accumulate(equity) - 1).min():.1%}",
-    }
-
-
-def show_backtest(data, pct):
-    st.subheader("الاختبار التاريخي")
-    risk = st.sidebar.slider("المخاطرة لكل صفقة %", 0.25, 3.0, 1.0, 0.25)
-    cost = st.sidebar.number_input("تكلفة كل تنفيذ %", 0.0, 1.0, 0.05, 0.01)
-    allow_short = st.sidebar.checkbox("اختبار البيع (الموجات الهابطة)", False)
-    rows, open_count = [], 0
-    for sym, df in data.items():
-        trades, still_open = backtest(df, pct, cost, allow_short)
-        rows += [{"الشركة": sym, **x} for x in trades]
-        open_count += still_open
-    if not rows:
-        st.write("لا توجد صفقات مغلقة بهذه الإعدادات.")
-        return
-    t = pd.DataFrame(rows).sort_values("دخول").reset_index(drop=True)
-
-    def group(col):
-        return pd.DataFrame([{col: name, **stats(g, risk)} for name, g in t.groupby(col)])
-
-    st.write("**الإجمالي**")
-    st.dataframe(pd.DataFrame([stats(t, risk)]), hide_index=True)
-    half = len(t) // 2
-    if half:
-        st.write("**النصف الأقدم مقابل الأحدث** (هل النتيجة ثابتة؟)")
-        st.dataframe(pd.DataFrame([{"الفترة": "الأقدم", **stats(t.iloc[:half], risk)},
-                                   {"الفترة": "الأحدث", **stats(t.iloc[half:], risk)}]),
-                     hide_index=True)
-    st.write("**حسب الموجة**")
-    st.dataframe(group("الموجة"), hide_index=True)
-    st.write("**حسب الشركة**")
-    st.dataframe(group("الشركة"), hide_index=True)
-    with st.expander("كل الصفقات"):
-        st.dataframe(t.drop(columns="stop_frac").round({"R": 2}), hide_index=True)
-    st.caption(f"R = مقدار المخاطرة. صفقات لم تُغلق بعد وغير محسوبة: {open_count}. "
-               "العائد والتراجع تقريبيان (من الصفقات المغلقة فقط، وتداخلها مبسط). "
-               "الأداء السابق لا يضمن المستقبل.")
-
-
-DEFAULT_SYMBOLS = ("SPX,NDX,SPY,QQQ,NVDA,AAPL,TSLA,MSFT,AMZN,META,GOOGL,CRWD,RDDT,XOM,ARM,"
-                   "FSLR,ANET,AVGO,LOW,SBUX,DLTR,CVX,SPCX,ADBE,SNDX,MRVL,KLAC,AEM,ZM,NUE,APD,QCOM,SHOP,ABNB,LYFT,SNOW,DOCU,CSCO,INTC")
-# Yahoo uses different codes for the indexes
-YAHOO = {"SPX": "^GSPC", "NDX": "^NDX"}
-
-
-@st.cache_data(ttl=120)
-def load(symbol, interval):
+@st.cache_data(ttl=120, show_spinner="جاري تحميل الأسعار...")
+def load_all(symbols, interval):
     import yfinance as yf
-    period = {"1d": "10y", "1h": "730d"}[interval]
-    df = yf.download(YAHOO.get(symbol, symbol), period=period, interval=interval,
-                     auto_adjust=True, progress=False)
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    return df.dropna()
+    raw = yf.download(list(symbols), period="60d", interval=interval,
+                      group_by="ticker", auto_adjust=True, progress=False)
+    now = pd.Timestamp.now(tz="UTC")
+    out = {}
+    for s in symbols:
+        try:
+            df = raw[s].dropna()
+        except KeyError:
+            continue
+        out[s] = df[bar_end(df, interval) <= now]  # closed candles only
+    return out
 
 
 def main():
-    st.set_page_config(page_title="ماسح الموجات", layout="wide")
-    st.title("ماسح الموجات")
-    text = st.sidebar.text_area(
-        "الشركات (افصل بفاصلة)",
-        DEFAULT_SYMBOLS)
-    interval = st.sidebar.selectbox("الفريم", ["1d", "1h"])
-    pct = st.sidebar.slider("حجم الموجة (نسبة الانعكاس %)", 1.0, 15.0,
-                            5.0 if interval == "1d" else 2.5, 0.5)
+    st.set_page_config(page_title="ماسح موجات الذيب", layout="wide")
+    st.title("🐺 ماسح موجات الذيب (شراء فقط)")
+    default = ",".join(s for s in app.DEFAULT_SYMBOLS.split(",")
+                       if s not in ("SPX", "NDX"))
+    text = st.sidebar.text_area("الشركات", default)
+    cost = st.sidebar.number_input("تكلفة كل تنفيذ %", 0.0, 1.0, 0.05, 0.01)
+    symbols = tuple(dict.fromkeys(x.strip().upper() for x in text.split(",") if x.strip()))
+    if st.button("🔄 تحديث"):
+        st.cache_data.clear()
 
-    symbols = list(dict.fromkeys(s.strip().upper() for s in text.split(",") if s.strip()))
-    results, data, failed = {}, {}, []
-    for sym in symbols:
-        try:
-            full = load(sym, interval)
-            df = full.iloc[:-1]  # count on closed candles only
-            if len(df) < 60:
-                raise ValueError("no data")
-            now = float(full["Close"].iloc[-1])  # latest available price
-            data[sym], results[sym] = df, count_wave(df, pct, now)
-        except Exception:
-            failed.append(sym)
-    if failed:
-        st.warning("تعذر جلب: " + "، ".join(failed))
-    if not results:
+    market = load_all(("SPY",), "1h").get("SPY")
+    frames = {tf: load_all(symbols, tf) for tf in ("15m", "5m", "2m")}
+    if market is None or market.empty:
+        st.error("تعذر جلب بيانات السوق، حاول بعد دقيقة.")
         return
+    ema = market["Close"].ewm(span=50, adjust=False).mean()
+    if not (market["Close"].iloc[-1] > ema.iloc[-1] > ema.iloc[-6]):
+        st.warning("اتجاه السوق (SPY على 1H) غير صاعد الآن: لا دخول جديد.")
 
-    def fmt(x):
-        return "—" if pd.isna(x) else f"{x:.2f}"
+    found, trades, loaded = [], [], 0
+    for s in symbols:
+        if any(s not in frames[tf] or frames[tf][s].empty for tf in frames):
+            continue
+        loaded += 1
+        m15, m5, m2 = (frames[tf][s] for tf in ("15m", "5m", "2m"))
+        setups = analyze(m15, m5, m2, market)
+        trades += [{"الشركة": s, **t} for t in backtest(m2, setups, cost)]
+        last_day = sorted(set(m2.index.date))[-2:]
+        recent = [x for x in setups if x["time"].date() in last_day]
+        if recent:
+            found.append((s, max(recent, key=lambda x: (x["stage"], x["time"]))))
 
-    table = pd.DataFrame([{
-        "الشركة": s, "الاتجاه": r["direction"], "الموجة": r["wave"],
-        "السعر": fmt(r["price"]), "وقف الخسارة (الإبطال)": fmt(r["stop"]),
-        "بعد السعر عن الوقف %": "—" if pd.isna(r["stop"]) else
-            f"{abs(r['price'] - r['stop']) / r['price']:.2%}",
-        "الهدف": fmt(r["target"]), "العائد/المخاطرة": fmt(r["rr"]),
-        "الحالة": r["note"]} for s, r in results.items()])
-    st.dataframe(table, hide_index=True)
+    ready = [x for x in found if x[1]["stage"] == 7]
+    near = [x for x in found if 4 <= x[1]["stage"] < 7]
+    a, b, c = st.columns(3)
+    a.metric("تم فحصها", loaded)
+    b.metric("مكتملة", len(ready))
+    c.metric("قريبة", len(near))
+    if not found:
+        st.info("لا توجد نماذج في آخر يومي تداول. هذا طبيعي مع سبعة شروط.")
 
-    sym = st.selectbox("اعرض شارت", list(results))
-    r, full_df = results[sym], data[sym]
-    df = full_df.tail(500)
-    start = len(full_df) - len(df)
-    shown = [p for p in r["pivots"] if p[0] >= start]
-    fig = go.Figure(go.Candlestick(x=df.index, open=df["Open"], high=df["High"],
-                                   low=df["Low"], close=df["Close"], name=sym))
-    fig.add_scatter(x=[full_df.index[p[0]] for p in shown],
-                    y=[p[1] for p in shown], mode="lines", name="الموجات")
-    if r["used"]:
-        fig.add_scatter(x=[full_df.index[p[0]] for p in r["used"]],
-                        y=[p[1] for p in r["used"]], mode="markers+text",
-                        text=[str(i) for i in range(len(r["used"]))],
-                        textposition="top center", name="العد")
-    if not pd.isna(r["stop"]):
-        fig.add_hline(y=r["stop"], line_color="red", annotation_text="وقف / إبطال")
-        fig.add_hline(y=r["target"], line_color="green", annotation_text="هدف")
-    fig.update_layout(height=550, xaxis_rangeslider_visible=False)
-    st.plotly_chart(fig)
-    st.caption("عد آلي مبسط لموجات إليوت، وليس توصية. راجع الاختبار التاريخي.")
-    if st.checkbox("شغّل الاختبار التاريخي لكل الشركات"):
-        show_backtest(data, pct)
+    for s, x in sorted(found, key=lambda v: (-v[1]["stage"], v[0])):
+        with st.container(border=True):
+            when = x["time"].tz_convert("Asia/Riyadh")
+            st.subheader(f"{s} — {x['stage']}/7")
+            st.caption(f"آخر تقدم: {when:%m-%d %H:%M} بتوقيت الرياض")
+            st.write("  \n".join(("✅ " if n < x["stage"] else "⬜ ") + name
+                                 for n, name in enumerate(STEPS)))
+            if x["stage"] < 7:
+                continue
+            m2 = frames["2m"][s]
+            price = float(m2["Close"].iloc[-1])
+            st.markdown(f"**الدخول:** {x['entry']:.2f} | **الوقف:** {x['stop']:.2f} | "
+                        f"**الهدف:** {x['target']:.2f} | **السعر:** {price:.2f}")
+            after = m2.iloc[x["i"] + 1:]
+            if (after["Low"] <= x["stop"]).any():
+                st.error("ضرب الوقف")
+            elif (after["High"] >= x["target"]).any():
+                st.success("تحقق الهدف")
+            if st.toggle("الشارت", key=f"c_{s}"):
+                view = frames["15m"][s]
+                p = x["w"]["p"]
+                components.html(app.lines_chart(view, {
+                    "used": p, "price": price, "stop": x["stop"],
+                    "target": x["target"]}), height=420)
+                st.caption("الأرقام 0 إلى 3 هي نقاط الذيب 1 إلى 4.")
+
+    st.subheader("الاختبار التاريخي (آخر 60 يوماً)")
+    if not trades:
+        st.write("لا توجد صفقات مغلقة.")
+    else:
+        t = pd.DataFrame(trades).sort_values("دخول")
+        loss = -t.loc[t["R"] <= 0, "R"].sum()
+        a, b, c, d = st.columns(4)
+        a.metric("الصفقات", len(t))
+        b.metric("نسبة النجاح", f"{(t['R'] > 0).mean():.0%}")
+        c.metric("التوقع (R)", f"{t['R'].mean():.2f}")
+        d.metric("عامل الربح", f"{t.loc[t['R'] > 0, 'R'].sum() / loss:.2f}" if loss else "—")
+        st.dataframe(t, hide_index=True)
+    st.caption("أقل من 30 صفقة لا يُحكم عليها. أسعار Yahoo قد تتأخر. ليست توصية.")
 
 
 if __name__ == "__main__":
