@@ -1,20 +1,91 @@
-"""Automated 24/7 Wolfe-Wave Scanner (7-condition BUY setup) + Telegram Alerts + 60-day CSV Journal.
+"""Wolfe-wave screener (buy only): 7 conditions across 1h / 15m / 5m / 2m.
 
-Features:
-- Sends a clearly labeled EARLY WATCH Telegram alert at stage 4/7 (5m sweep) and 5/7 (2m CHoCH)
-  for fresh setups in the last 12h (stored as status='WATCH' inside wolfe_trades.csv for dedup).
-- Sends a full BUY Telegram alert at stage 7/7 (OB+FVG confirmation, R:R >= 1.5) for fresh setups
-  in the last 48h and logs them in wolfe_trades.csv for 60 days (OPEN -> WIN / LOSS).
-- Zero extra files needed; no Streamlit or app.py dependency; strictly causal (no lookahead).
+Every rule uses only candles and swings that were closed and confirmed at that moment
+(no lookahead, no repainting).
 """
-import html
-import os
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
-import requests
-import yfinance as yf
+import streamlit as st
+import streamlit.components.v1 as components
+
+import json as _json
+
+# Standalone dark-mode TradingView Lightweight Charts renderer (no dependency on app.py)
+TV_CODES = {}
+
+
+def lines_chart(df, info):
+    """Render candlesticks + Wolfe points 1-4 + optional Stop/Target/Price dashed lines."""
+    tail = df.tail(120)
+    candles = [
+        {
+            "time": int(ts.timestamp()),
+            "open": round(float(r["Open"]), 4),
+            "high": round(float(r["High"]), 4),
+            "low": round(float(r["Low"]), 4),
+            "close": round(float(r["Close"]), 4),
+        }
+        for ts, r in tail.iterrows()
+    ]
+    markers = []
+    for label_idx, pt in enumerate(info.get("used") or [], start=1):
+        bar_i, px, side = pt
+        if 0 <= bar_i < len(df):
+            ts_pt = int(df.index[bar_i].timestamp())
+            markers.append({
+                "time": ts_pt,
+                "position": "belowBar" if side == "L" else "aboveBar",
+                "color": "#facc15",
+                "shape": "circle",
+                "text": str(label_idx),
+            })
+    lines_js = []
+    for key, title, color in (
+        ("price", "السعر", "#94a3b8"),
+        ("stop", "الوقف", "#ef4444"),
+        ("target", "الهدف", "#10b981"),
+    ):
+        val = info.get(key)
+        if val is not None and not np.isnan(val):
+            lines_js.append({"price": round(float(val), 4), "title": title, "color": color})
+    return f"""
+    <div id="wchart" style="width:100%;height:400px;background:#0d1117;border-radius:8px;"></div>
+    <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
+    <script>
+      const el = document.getElementById('wchart');
+      const chart = LightweightCharts.createChart(el, {{
+        layout: {{ background: {{ color: '#0d1117' }}, textColor: '#cbd5e1' }},
+        grid: {{ vertLines: {{ color: '#1e293b' }}, horzLines: {{ color: '#1e293b' }} }},
+        timeScale: {{ timeVisible: true, borderColor: '#334155' }},
+        rightPriceScale: {{ borderColor: '#334155' }},
+      }});
+      const series = chart.addCandlestickSeries({{
+        upColor: '#10b981', downColor: '#ef4444',
+        borderVisible: false, wickUpColor: '#10b981', wickDownColor: '#ef4444',
+      }});
+      series.setData({_json.dumps(candles)});
+      const markers = {_json.dumps(markers)}.sort((a,b) => a.time - b.time);
+      if (markers.length) series.setMarkers(markers);
+      for (const ln of {_json.dumps(lines_js, ensure_ascii=False)}) {{
+        series.createPriceLine({{
+          price: ln.price, color: ln.color, lineWidth: 2,
+          lineStyle: 2, axisLabelVisible: true, title: ln.title,
+        }});
+      }}
+      chart.timeScale().fitContent();
+    </script>
+    """
+
+STEPS = [
+    "اتجاه السوق 1H",
+    "موجة إليوت 3 (15M)",
+    "موجة الذيب (15M)",
+    "سحب السيولة 5M",
+    "CHoCH / MSS 2M",
+    "OB + FVG 2M",
+    "تأكيد الدخول 2M",
+]
+MINUTES = {"2m": 2, "5m": 5, "15m": 15, "1h": 60}
 
 DEFAULT_SYMBOLS = (
     "SPX,NDX,SPY,QQQ,NVDA,AAPL,TSLA,MSFT,AMZN,META,GOOGL,CRWD,RDDT,XOM,ARM,"
@@ -32,81 +103,10 @@ STRONG_UNIVERSE = (
     "HD,LOW,TJX,NKE,PG,CL"
 )
 
-MINUTES = {"2m": 2, "5m": 5, "15m": 15, "1h": 60}
-MIN_RR = 1.5
-COST_PCT = 0.05
-RETENTION_DAYS = 60
-EARLY_WATCH_STAGES = (4, 5)
-CSV_PATH = Path("wolfe_trades.csv")
-CSV_COLS = [
-    "id",
-    "symbol",
-    "signal_time",
-    "stage",
-    "entry",
-    "stop",
-    "target",
-    "rr",
-    "status",
-    "exit_time",
-    "exit_price",
-    "R",
-    "alerted",
-]
-
-TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TG_CHAT = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-
-
-def get_symbols():
-    def_list = [
-        s.strip().upper()
-        for s in DEFAULT_SYMBOLS.split(",")
-        if s.strip() and s.strip().upper() not in ("SPX", "NDX")
-    ]
-    str_list = [s.strip().upper() for s in STRONG_UNIVERSE.split(",") if s.strip()]
-    return tuple(dict.fromkeys(def_list + str_list))
-
-
-def send_telegram(text_html):
-    if not TG_TOKEN or not TG_CHAT:
-        print("[TG SKIP] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID missing.")
-        return False
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-    try:
-        r = requests.post(
-            url,
-            json={
-                "chat_id": TG_CHAT,
-                "text": text_html,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=15,
-        )
-        if r.status_code != 200:
-            print(f"[TG ERR] HTTP {r.status_code}: {r.text[:300]}")
-            return False
-        return True
-    except Exception as exc:
-        print(f"[TG ERR] {exc}")
-        return False
-
-
-def bar_end(df, tf):
-    return df.index + pd.Timedelta(minutes=MINUTES[tf])
-
-
-def _to_utc(df):
-    out = df.copy()
-    if out.index.tz is None:
-        out.index = out.index.tz_localize("UTC")
-    else:
-        out.index = out.index.tz_convert("UTC")
-    return out
 
 
 def fractals(df, k):
+    """Raw swing points (index, price, 'H'|'L'); each is confirmed k bars later."""
     h, l = df["High"].to_numpy(), df["Low"].to_numpy()
     for i in range(k, len(df) - k):
         if h[i] == h[i - k:i + k + 1].max():
@@ -116,6 +116,7 @@ def fractals(df, k):
 
 
 def add_pivot(out, point):
+    """Keep swings alternating: a more extreme same-side point replaces the last."""
     if out and out[-1][2] == point[2]:
         better = point[1] >= out[-1][1] if point[2] == "H" else point[1] <= out[-1][1]
         if better:
@@ -125,7 +126,16 @@ def add_pivot(out, point):
 
 
 def causal_fractals(df, k, kind):
-    return [(idx + k, idx, price) for idx, price, side in fractals(df, k) if side == kind]
+    """Confirmed raw swing points as (confirm_idx, swing_idx, price).
+
+    Unlike alternating pivots built on the full future DataFrame, a confirmed
+    raw fractal is never retroactively overwritten by a later bar.
+    """
+    out = []
+    for idx, price, side in fractals(df, k):
+        if side == kind:
+            out.append((idx + k, idx, price))
+    return out
 
 
 def line(a, b, x):
@@ -133,14 +143,16 @@ def line(a, b, x):
 
 
 def wolfe_candidates(m15, k=3):
+    """Bullish points 1-4 (point 5 comes later), inside an Elliott wave 2."""
     low, high = m15["Low"].to_numpy(), m15["High"].to_numpy()
-    out, piv, seen = [], [], set()
-    for point in fractals(m15, k):
+    out = []
+    piv, seen = [], set()
+    for point in fractals(m15, k):  # in time order, so nothing repaints
         add_pivot(piv, point)
         if len(piv) < 4 or piv[-1][2] != "H":
             continue
         p = list(piv[-4:])
-        end = point[0] + k + 1
+        end = point[0] + k + 1  # bars known when this swing was confirmed
         p1, p2, p3, p4 = p
         if p1[2] != "L" or p4[0] in seen:
             continue
@@ -149,6 +161,7 @@ def wolfe_candidates(m15, k=3):
         if not (falling and converging):
             continue
         seen.add(p4[0])
+        # Elliott: wave 0 -> wave 1 top, then this structure is wave 2
         a = max(0, p1[0] - 150)
         if p1[0] - a < 10:
             continue
@@ -161,8 +174,12 @@ def wolfe_candidates(m15, k=3):
     return out
 
 
-def find_setups(m15, m5, m2, market, min_rr=MIN_RR):
-    """Return setups that reached stage 4, 5 (early watch) or stage 7 (completed)."""
+def bar_end(df, tf):
+    return df.index + pd.Timedelta(minutes=MINUTES[tf])
+
+
+def analyze(m15, m5, m2, market, min_rr=1.5, require_ob_fvg=True):
+    """Return every setup found, with how far it progressed (stage 1-7)."""
     if min(len(m15), len(m5), len(m2)) < 100 or len(market) < 60:
         return []
     ema = market["Close"].ewm(span=50, adjust=False).mean()
@@ -171,9 +188,11 @@ def find_setups(m15, m5, m2, market, min_rr=MIN_RR):
     end15, end5, end2 = bar_end(m15, "15m"), bar_end(m5, "5m"), bar_end(m2, "2m")
     low5, close5 = m5["Low"].to_numpy(), m5["Close"].to_numpy()
     o, h, l, c = (m2[x].to_numpy() for x in ["Open", "High", "Low", "Close"])
+
+    # Strictly causal confirmed fractals (no retroactive replacement)
     swings5_low = causal_fractals(m5, 3, "L")
     swings2_high = causal_fractals(m2, 3, "H")
-    found = []
+    results = []
 
     for w in wolfe_candidates(m15):
         p1, p2, p3, p4 = w["p"]
@@ -181,15 +200,18 @@ def find_setups(m15, m5, m2, market, min_rr=MIN_RR):
         k = up_times.searchsorted(t4, side="right") - 1
         if k < 50 or not bool(up.iloc[k]):
             continue
+        s = {"time": t4, "stage": 2, "w": w}
 
         start5 = m5.index.searchsorted(t4)
         sweep = None
         for i in range(start5, min(start5 + 150, len(m5))):
             x = m15.index.searchsorted(m5.index[i], side="right") - 1
             if low5[i] <= w["wave0"]:
-                break
+                break  # wave 2 broke the start of wave 1
             if low5[i] >= p3[1] or low5[i] > line(p1, p3, x):
                 continue
+            s["stage"], s["time"] = 3, end5[i]  # Wolfe point 5 reached
+            # Keep scanning if this sweep is shallower than 0.382 instead of aborting
             depth = (w["wave1"] - low5[i]) / (w["wave1"] - w["wave0"])
             if depth < 0.382:
                 continue
@@ -197,156 +219,156 @@ def find_setups(m15, m5, m2, market, min_rr=MIN_RR):
             if earlier and low5[i] < earlier[-1] < close5[i]:
                 sweep = i
                 break
-        if sweep is None:
-            continue
 
-        # Record stage 4 (5m liquidity sweep complete)
+        if sweep is None:
+            results.append(s)
+            continue
+        s.update(stage=4, time=end5[sweep])
+
         a = m2.index.searchsorted(m5.index[sweep])
         b = m2.index.searchsorted(end5[sweep])
-        stop_est = float(np.argmin(l[a:b]) * 0 + np.min(l[a:b])) if a < b else float(low5[sweep])
-        found.append({
-            "stage": 4,
-            "signal_time": end5[sweep],
-            "entry": round(float(close5[sweep]), 4),
-            "stop": round(stop_est, 4),
-            "target": "",
-            "rr": "",
-        })
         if a >= b:
             continue
-
         bottom = a + int(np.argmin(l[a:b]))
         stop = float(l[bottom])
 
+        # Strictly causal: swing high formed before bottom AND confirmed before bar i
         choch = None
         for i in range(bottom + 1, min(bottom + 60, len(m2))):
             if l[i] < stop:
                 break
-            before = [
-                v for conf, j, v in swings2_high if j < bottom and conf < i and j > bottom - 80
-            ]
+            before = [v for conf, j, v in swings2_high if j < bottom and conf < i and j > bottom - 80]
             if before and c[i] > before[-1]:
                 choch = i
                 break
         if choch is None:
+            results.append(s)
             continue
+        s.update(stage=5, time=end2[choch])
 
-        # Record stage 5 (2m CHoCH / MSS complete)
-        found.append({
-            "stage": 5,
-            "signal_time": end2[choch],
-            "entry": round(float(c[choch]), 4),
-            "stop": round(stop, 4),
-            "target": "",
-            "rr": "",
-        })
+        if require_ob_fvg:
+            block = next(
+                (j for j in range(choch - 1, max(bottom - 5, 0), -1) if c[j] < o[j]),
+                None,
+            )
+            gap = next(
+                (j for j in range(choch, bottom + 1, -1) if l[j] > h[j - 2]),
+                None,
+            )
+            if block is None or gap is None:
+                results.append(s)
+                continue
+            zone_low = float(l[block])
+            zone_high = float(max(h[block], l[gap]))
+            s.update(stage=6, zone=(zone_low, zone_high))
 
-        block = next(
-            (j for j in range(choch - 1, max(bottom - 5, 0), -1) if c[j] < o[j]),
-            None,
-        )
-        gap = next(
-            (j for j in range(choch, bottom + 1, -1) if l[j] > h[j - 2]),
-            None,
-        )
-        if block is None or gap is None:
+            for i in range(max(choch, gap) + 1, min(choch + 60, len(m2))):
+                if l[i] < stop:
+                    s["stage"] = 0  # failed
+                    break
+                if l[i] <= zone_high and c[i] > o[i] and c[i] > zone_low:
+                    x = m15.index.searchsorted(m2.index[i], side="right") - 1
+                    target = float(line(p1, p4, x))
+                    entry = float(c[i])
+                    if target > entry > stop and (target - entry) / (entry - stop) >= min_rr:
+                        s.update(
+                            stage=7,
+                            time=end2[i],
+                            i=i,
+                            entry=entry,
+                            stop=stop,
+                            target=target,
+                        )
+                    else:
+                        s["stage"] = 0
+                    break
+        else:
+            # Relaxed 6/7 mode: enter immediately on CHoCH candle close
+            x = m15.index.searchsorted(m2.index[choch], side="right") - 1
+            target = float(line(p1, p4, x))
+            entry = float(c[choch])
+            if target > entry > stop and (target - entry) / (entry - stop) >= min_rr:
+                s.update(
+                    stage=7,
+                    time=end2[choch],
+                    i=choch,
+                    entry=entry,
+                    stop=stop,
+                    target=target,
+                )
+            else:
+                s["stage"] = 0
+
+        if s["stage"]:
+            results.append(s)
+    return results
+
+
+def backtest(m2, setups, cost_pct=0.05, min_rr=1.5):
+    o, h, l = (m2[x].to_numpy() for x in ["Open", "High", "Low"])
+    trades, free_from = [], 0
+    for s in sorted((x for x in setups if x["stage"] == 7), key=lambda x: x["i"]):
+        k = s["i"] + 1
+        if k >= len(m2) or k < free_from:
             continue
-        zone_low = float(l[block])
-        zone_high = float(max(h[block], l[gap]))
-
-        for i in range(max(choch, gap) + 1, min(choch + 60, len(m2))):
-            if l[i] < stop:
-                break
-            if l[i] <= zone_high and c[i] > o[i] and c[i] > zone_low:
-                x = m15.index.searchsorted(m2.index[i], side="right") - 1
-                target = float(line(p1, p4, x))
-                entry = float(c[i])
-                if target > entry > stop:
-                    rr = (target - entry) / (entry - stop)
-                    if rr >= min_rr:
-                        found.append({
-                            "stage": 7,
-                            "signal_time": end2[i],
-                            "entry": round(entry, 4),
-                            "stop": round(stop, 4),
-                            "target": round(target, 4),
-                            "rr": round(rr, 2),
-                        })
-                break
-    return found
-
-
-def load_journal(path=CSV_PATH):
-    if not path.exists():
-        return pd.DataFrame(columns=CSV_COLS)
-    try:
-        df = pd.read_csv(path)
-        for col in CSV_COLS:
-            if col not in df.columns:
-                df[col] = 7 if col == "stage" else ""
-        return df[CSV_COLS]
-    except Exception:
-        return pd.DataFrame(columns=CSV_COLS)
-
-
-def prune_60d(df, now=None):
-    if df.empty:
-        return df
-    now = now or pd.Timestamp.now(tz="UTC")
-    cutoff = now - pd.Timedelta(days=RETENTION_DAYS)
-    ts = pd.to_datetime(df["signal_time"], utc=True, errors="coerce")
-    return df[ts >= cutoff].copy().reset_index(drop=True)
-
-
-def resolve_open_trades(df, frames_m2, cost_pct=COST_PCT):
-    if df.empty:
-        return df, 0
-    closed_count = 0
-    for idx, row in df.iterrows():
-        if str(row["status"]) != "OPEN":
+        entry = float(o[k])
+        if not (s["stop"] < entry < s["target"]):
             continue
-        sym = str(row["symbol"])
-        m2 = frames_m2.get(sym)
-        if m2 is None or m2.empty:
+        if (s["target"] - entry) / (entry - s["stop"]) < min_rr:
             continue
-        sig_ts = pd.to_datetime(row["signal_time"], utc=True, errors="coerce")
-        if pd.isna(sig_ts):
-            continue
-        after = m2[m2.index >= sig_ts]
-        if after.empty:
-            continue
-        entry = float(row["entry"])
-        stop = float(row["stop"])
-        target = float(row["target"])
-        risk = entry - stop
-        if risk <= 0:
-            continue
-        o, h, l = (after[col].to_numpy() for col in ("Open", "High", "Low"))
-        for i in range(len(after)):
-            if l[i] <= stop:
-                exit_px = float(min(o[i], stop))
-                status = "LOSS"
-            elif h[i] >= target:
-                exit_px = float(target)
-                status = "WIN"
+        for i in range(k, len(m2)):
+            if l[i] <= s["stop"]:
+                price = float(min(o[i], s["stop"]))
+            elif h[i] >= s["target"]:
+                price = float(s["target"])
             else:
                 continue
-            gain = exit_px - entry - (entry + exit_px) * cost_pct / 100
-            df.at[idx, "status"] = status
-            df.at[idx, "exit_time"] = after.index[i].isoformat()
-            df.at[idx, "exit_price"] = round(exit_px, 4)
-            df.at[idx, "R"] = round(gain / risk, 2)
-            closed_count += 1
+            gain = price - entry - (entry + price) * cost_pct / 100
+            r_val = round(gain / (entry - s["stop"]), 2)
+            trades.append({
+                "دخول": m2.index[k],
+                "خروج": m2.index[i],
+                "R": r_val,
+                "النتيجة": "ربح" if r_val > 0 else "خسارة",
+            })
+            free_from = i + 1
             break
-    return df, closed_count
+    return trades
 
 
-def load_batch(symbols, interval, period="60d"):
+def portfolio_filter(trades, max_open=5):
+    """Apply a portfolio-wide max concurrent open positions cap."""
+    if not trades or max_open <= 0:
+        return trades
+    ordered = sorted(trades, key=lambda t: t["دخول"])
+    kept, active_exits = [], []
+    for t in ordered:
+        active_exits = [ex for ex in active_exits if ex > t["دخول"]]
+        if len(active_exits) < max_open:
+            kept.append(t)
+            active_exits.append(t["خروج"])
+    return kept
+
+
+def _to_utc(df):
+    if df.index.tz is None:
+        df = df.copy()
+        df.index = df.index.tz_localize("UTC")
+    else:
+        df = df.copy()
+        df.index = df.index.tz_convert("UTC")
+    return df
+
+
+@st.cache_data(ttl=300, show_spinner="جاري تحميل الأسعار...")
+def load_all(symbols, interval):
+    import yfinance as yf
+
     if not symbols:
         return {}
     raw = yf.download(
         list(symbols),
-        period=period,
+        period="60d",
         interval=interval,
         group_by="ticker",
         auto_adjust=True,
@@ -370,7 +392,7 @@ def load_batch(symbols, interval, period="60d"):
             if df.empty or not all(col in df.columns for col in ("Open", "High", "Low", "Close")):
                 continue
             df = _to_utc(df)
-            df = df[bar_end(df, interval) <= now]
+            df = df[bar_end(df, interval) <= now]  # closed candles only
             if not df.empty:
                 out[s] = df
         except Exception:
@@ -378,104 +400,217 @@ def load_batch(symbols, interval, period="60d"):
     return out
 
 
-def format_alert_html(sym, rec):
-    sig_ts = pd.to_datetime(rec["signal_time"], utc=True).tz_convert("Asia/Riyadh")
-    tv_url = f"https://www.tradingview.com/chart/?symbol={html.escape(sym)}&amp;interval=15"
-    stage = int(rec["stage"])
-    if stage == 7:
-        dist_pct = (rec["entry"] - rec["stop"]) / rec["entry"] * 100
-        return (
-            f"🐺 <b>موجة ذيب مكتملة (7/7) — شراء BUY</b>\n"
-            f"السهم: <b>{html.escape(sym)}</b>\n"
-            f"الدخول (إغلاق التأكيد): <b>{rec['entry']:.2f}</b>\n"
-            f"وقف الخسارة: <b>{rec['stop']:.2f}</b> ({dist_pct:.2f}%)\n"
-            f"الهدف (EPA 1-4): <b>{rec['target']:.2f}</b>\n"
-            f"العائد/المخاطرة: <b>{rec['rr']:.2f}R</b>\n"
-            f"الوقت: {sig_ts:%Y-%m-%d %H:%M} بتوقيت الرياض\n"
-            f"<a href='{tv_url}'>فتح الشارت على TradingView</a>"
-        )
-    stage_label = "سحب سيولة 5M مكتمل" if stage == 4 else "CHoCH / MSS 2M مكتمل"
+def badge(text, color):
     return (
-        f"👀 <b>متابعة مبكرة — موجة ذيب ({stage}/7)</b>\n"
-        f"السهم: <b>{html.escape(sym)}</b>\n"
-        f"المرحلة: <b>{stage_label}</b>\n"
-        f"السعر الحالي: <b>{rec['entry']:.2f}</b> | قاع النقطة 5: <b>{rec['stop']:.2f}</b>\n"
-        f"⚠️ ليست إشارة دخول بعد — انتظر تأكيد <b>OB + FVG (7/7)</b>\n"
-        f"الوقت: {sig_ts:%Y-%m-%d %H:%M} بتوقيت الرياض\n"
-        f"<a href='{tv_url}'>مراقبة الشارت على TradingView</a>"
+        "<span style='display:inline-block;padding:3px 10px;border-radius:8px;"
+        f"color:white;margin-left:6px;font-size:14px;background:{color}'>{text}</span>"
     )
 
 
+def status(x, m2):
+    """What to do with a completed setup right now."""
+    after = m2.iloc[x["i"] + 1:]
+    price = float(m2["Close"].iloc[-1])
+    hit_stop = np.flatnonzero((after["Low"] <= x["stop"]).to_numpy())
+    hit_target = np.flatnonzero((after["High"] >= x["target"]).to_numpy())
+    if len(hit_stop) and (not len(hit_target) or hit_stop[0] <= hit_target[0]):
+        return "ضرب الوقف", "#dc2626", False
+    if len(hit_target):
+        return "تحقق الهدف", "#059669", False
+    if price - x["entry"] > 0.5 * (x["entry"] - x["stop"]):
+        return "فات الدخول، لا تلاحقه", "#475569", False
+    return "صالحة للمتابعة", "#059669", True
+
+
+def card(s, x, m15, m2, capital, risk):
+    price = float(m2["Close"].iloc[-1])
+    done = x["stage"] == 7
+    with st.container(border=True):
+        if done:
+            label, color, _ = status(x, m2)
+            tags = badge("شراء BUY 🟢", "#059669") + badge(label, color)
+        else:
+            tags = badge(f"قيد التكوين {x['stage']}/7", "#d97706")
+            tags += badge("ليست إشارة دخول", "#475569")
+        when = x["time"].tz_convert("Asia/Riyadh")
+        lines = [f"<b>السعر الحالي:</b> {price:.2f}"]
+        if done:
+            dist = x["entry"] - x["stop"]
+            qty = int(min(capital * risk / 100 / dist, capital / x["entry"])) if dist > 0 else 0
+            rr = (x["target"] - x["entry"]) / dist if dist > 0 else 0.0
+            lines += [
+                f"<b>إغلاق إشارة الدخول:</b> {x['entry']:.2f}",
+                f"<b>وقف الخسارة:</b> {x['stop']:.2f} (يبعد {dist / x['entry']:.2%})",
+                f"<b>الهدف (EPA 1-4):</b> {x['target']:.2f}",
+                f"<b>العائد/المخاطرة:</b> {rr:.2f} | <b>الكمية:</b> {qty} سهم",
+            ]
+        lines.append(f"<small>آخر تقدم: {when:%m-%d %H:%M} بتوقيت الرياض</small>")
+        st.markdown(
+            "<div dir='rtl' style='text-align:right;line-height:2'>"
+            f"<h3 style='margin:0'>{s}</h3>{tags}<br>"
+            + "<br>".join(lines)
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+        st.progress(x["stage"] / 7)
+        with st.expander(f"الشروط: {x['stage']} من 7"):
+            st.write(
+                "  \n".join(
+                    ("✅ " if n < x["stage"] else "⬜ ") + name
+                    for n, name in enumerate(STEPS)
+                )
+            )
+        code = TV_CODES.get(s, s)
+        st.link_button(
+            "📈 افتح في TradingView",
+            f"https://www.tradingview.com/chart/?symbol={code}&interval=15",
+        )
+        if st.toggle("اعرض الشارت مع الوقف والهدف", key=f"c_{s}"):
+            p = x["w"]["p"]
+            levels = (
+                {"stop": x["stop"], "target": x["target"]}
+                if done
+                else {"stop": np.nan, "target": np.nan}
+            )
+            components.html(
+                lines_chart(m15, {"used": p, "price": price, **levels}),
+                height=420,
+            )
+            st.caption("الأرقام 1 إلى 4 هي نقاط الذيب على الشارت.")
+
+
 def main():
-    symbols = get_symbols()
-    now = pd.Timestamp.now(tz="UTC")
-    df = prune_60d(load_journal(), now=now)
-    existing_ids = set(df["id"].astype(str).tolist())
+    st.set_page_config(page_title="ماسح موجات الذيب", layout="wide")
+    st.title("🐺 ماسح موجات الذيب (شراء فقط)")
+    def_list = [s.strip() for s in DEFAULT_SYMBOLS.split(",") if s.strip() and s.strip() not in ("SPX", "NDX")]
+    str_list = [s.strip() for s in STRONG_UNIVERSE.split(",") if s.strip()]
+    both_list = list(dict.fromkeys(def_list + str_list))
+    choice = st.sidebar.radio(
+        "قائمة الشركات",
+        [
+            f"قائمتي ({len(def_list)})",
+            f"الشركات الكبرى ({len(str_list)})",
+            f"الاثنتان معاً ({len(both_list)})",
+        ],
+        index=0,
+    )
+    if choice.startswith("قائمتي"):
+        default = ",".join(def_list)
+    elif choice.startswith("الشركات الكبرى"):
+        default = ",".join(str_list)
+    else:
+        default = ",".join(both_list)
+    text = st.sidebar.text_area("الشركات", default)
+    cost = st.sidebar.number_input("تكلفة كل تنفيذ %", 0.0, 1.0, 0.05, 0.01)
+    capital = st.sidebar.number_input("رأس المال ($)", 100.0, value=10000.0, step=500.0)
+    risk = st.sidebar.slider("المخاطرة لكل صفقة %", 0.25, 3.0, 0.25, 0.25)
+    min_rr = st.sidebar.slider("أقل عائد/مخاطرة (Min R:R)", 1.0, 4.0, 1.5, 0.25)
+    max_open = st.sidebar.slider("أقصى صفقات مفتوحة معاً", 1, 20, 5, 1)
+    require_ob_fvg = st.sidebar.toggle("تفعيل شرط OB + FVG (2M)", value=True)
+    min_stage = st.sidebar.slider("اعرض من وصل على الأقل إلى شرط", 2, 7, 4)
 
-    market = load_batch(("SPY",), "1h").get("SPY")
+    symbols = tuple(dict.fromkeys(x.strip().upper() for x in text.split(",") if x.strip()))
+    if st.button("🔄 تحديث"):
+        st.cache_data.clear()
+
+    market = load_all(("SPY",), "1h").get("SPY")
+    frames = {tf: load_all(symbols, tf) for tf in ("15m", "5m", "2m")}
     if market is None or market.empty:
-        print("[ERR] Failed to load SPY 1h market data.")
+        st.error("تعذر جلب بيانات السوق، حاول بعد دقيقة.")
         return
+    ema = market["Close"].ewm(span=50, adjust=False).mean()
+    if not (market["Close"].iloc[-1] > ema.iloc[-1] > ema.iloc[-6]):
+        st.warning("اتجاه السوق (SPY على 1H) غير صاعد الآن: لا دخول جديد.")
 
-    frames = {tf: load_batch(symbols, tf) for tf in ("15m", "5m", "2m")}
-    df, newly_closed = resolve_open_trades(df, frames["2m"])
-
-    new_rows = []
-    entry_cutoff = now - pd.Timedelta(hours=48)
-    watch_cutoff = now - pd.Timedelta(hours=12)
-
-    for sym in symbols:
-        if any(sym not in frames[tf] or frames[tf][sym].empty for tf in frames):
+    found, trades, loaded = [], [], 0
+    for s in symbols:
+        if any(s not in frames[tf] or frames[tf][s].empty for tf in frames):
             continue
-        m15, m5, m2 = (frames[tf][sym] for tf in ("15m", "5m", "2m"))
-        setups = find_setups(m15, m5, m2, market, min_rr=MIN_RR)
-        for s in setups:
-            stage = int(s["stage"])
-            sig_iso = s["signal_time"].isoformat()
-            # Keep backward compatibility with earlier stage-7 IDs
-            uid = f"{sym}|{sig_iso}" if stage == 7 else f"{sym}|W{stage}|{sig_iso}"
-            if uid in existing_ids:
-                continue
-            # Only log fresh early-watch alerts (avoid filling CSV with old 4/5 stages)
-            if stage in EARLY_WATCH_STAGES and s["signal_time"] < watch_cutoff:
-                continue
-            existing_ids.add(uid)
+        loaded += 1
+        m15, m5, m2 = (frames[tf][s] for tf in ("15m", "5m", "2m"))
+        setups = analyze(
+            m15, m5, m2, market, min_rr=min_rr, require_ob_fvg=require_ob_fvg
+        )
+        trades += [
+            {"الشركة": s, **t}
+            for t in backtest(m2, setups, cost_pct=cost, min_rr=min_rr)
+        ]
+        last_days = sorted(set(m2.index.date))[-2:]
+        recent = [x for x in setups if x["time"].date() in last_days]
+        if recent:
+            found.append((s, max(recent, key=lambda x: (x["stage"], x["time"]))))
 
-            is_fresh = s["signal_time"] >= (entry_cutoff if stage == 7 else watch_cutoff)
-            alerted = "no"
-            if is_fresh:
-                sent = send_telegram(format_alert_html(sym, s))
-                alerted = "yes" if sent else "err"
+    trades = portfolio_filter(trades, max_open=max_open)
+    ready = [x for x in found if x[1]["stage"] == 7]
+    near = [x for x in found if 4 <= x[1]["stage"] < 7]
+    a, b, c = st.columns(3)
+    a.metric("تم فحصها", loaded)
+    b.metric("مكتملة", len(ready))
+    c.metric("قريبة", len(near))
+    if not found:
+        st.info("لا توجد نماذج في آخر يومي تداول. هذا طبيعي مع الشروط الصارمة.")
 
-            new_rows.append({
-                "id": uid,
-                "symbol": sym,
-                "signal_time": sig_iso,
-                "stage": stage,
-                "entry": s["entry"],
-                "stop": s["stop"],
-                "target": s["target"],
-                "rr": s["rr"],
-                "status": "OPEN" if stage == 7 else "WATCH",
-                "exit_time": "",
-                "exit_price": "",
-                "R": "",
-                "alerted": alerted,
-            })
+    for s, x in sorted(found, key=lambda v: (-v[1]["stage"], v[0])):
+        if x["stage"] >= min_stage:
+            card(s, x, frames["15m"][s], frames["2m"][s], capital, risk)
 
-    if new_rows:
-        df = pd.concat([df, pd.DataFrame(new_rows)], ignore_index=True)
-        df, closed_new = resolve_open_trades(df, frames["2m"])
-        newly_closed += closed_new
+    st.subheader("📒 سجل الصفقات المكتملة (آخر 60 يوماً)")
+    from pathlib import Path
+    csv_path = Path("wolfe_trades.csv")
+    if csv_path.exists():
+        try:
+            jdf = pd.read_csv(csv_path)
+            if not jdf.empty:
+                cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=60)
+                jts = pd.to_datetime(jdf["signal_time"], utc=True, errors="coerce")
+                jdf = jdf[(jts >= cutoff) & (jdf["status"].astype(str) != "WATCH")].copy()
+            if jdf.empty:
+                st.info("لا توجد صفقات مكتملة مسجّلة خلال آخر 60 يوماً حتى الآن.")
+            else:
+                jdf["وقت الإشارة"] = (
+                    pd.to_datetime(jdf["signal_time"], utc=True, errors="coerce")
+                    .dt.tz_convert("Asia/Riyadh")
+                    .dt.strftime("%m-%d %H:%M")
+                )
+                status_map = {"OPEN": "مفتوحة ⏳", "WIN": "ربح ✅", "LOSS": "خسارة ❌"}
+                jdf["الحالة"] = jdf["status"].astype(str).map(lambda v: status_map.get(v, v))
+                show_cols = {
+                    "symbol": "الشركة",
+                    "وقت الإشارة": "وقت الإشارة",
+                    "entry": "الدخول",
+                    "stop": "الوقف",
+                    "target": "الهدف",
+                    "rr": "R:R",
+                    "الحالة": "الحالة",
+                    "R": "صافي R",
+                }
+                avail = [c for c in show_cols if c in jdf.columns]
+                st.dataframe(jdf[avail].rename(columns=show_cols), hide_index=True, use_container_width=True)
+        except Exception:
+            st.warning("تعذر قراءة wolfe_trades.csv حالياً.")
+    else:
+        st.info("سيظهر الجدول هنا تلقائياً بعد أول تشغيل لبوت wolfe_auto_alerts.py.")
 
-    df = prune_60d(df, now=now)
-    df = df.sort_values("signal_time", ascending=False).reset_index(drop=True)
-    df.to_csv(CSV_PATH, index=False)
-    n_watch = sum(1 for r in new_rows if r["status"] == "WATCH")
-    n_full = sum(1 for r in new_rows if r["status"] == "OPEN")
-    print(
-        f"[DONE] symbols={len(symbols)} new_7={n_full} new_watch={n_watch} "
-        f"closed_now={newly_closed} total_rows={len(df)}"
+    st.subheader("الاختبار التاريخي (آخر 60 يوماً)")
+    if not trades:
+        st.write("لا توجد صفقات مغلقة.")
+    else:
+        t = pd.DataFrame(trades).sort_values("دخول")
+        net_r = t["R"].sum()
+        equity = t["R"].cumsum()
+        max_dd = float((equity - equity.cummax()).min())
+        loss = -t.loc[t["R"] <= 0, "R"].sum()
+        pf = f"{t.loc[t['R'] > 0, 'R'].sum() / loss:.2f}" if loss else "—"
+        a, b, c, d, e = st.columns(5)
+        a.metric("الصفقات", len(t))
+        b.metric("نسبة النجاح", f"{(t['R'] > 0).mean():.0%}")
+        c.metric("صافي R", f"{net_r:+.2f}R")
+        d.metric("عامل الربح", pf)
+        e.metric("أقصى تراجع", f"{max_dd:.2f}R")
+        st.dataframe(t, hide_index=True)
+    st.caption(
+        "أقل من 30 صفقة لا يُحكم عليها. الباكتيست يدخل بسعر افتتاح الشمعة التالية مع "
+        "حساب العمولة وسقف الصفقات المفتوحة. أسعار Yahoo قد تتأخر. ليست توصية."
     )
 
 
