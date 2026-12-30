@@ -298,23 +298,23 @@ def show_zones(symbols, capital, risk, cost):
     for s in sorted(signals, key=lambda s: -s["score"]):
         shares = int(min(capital * risk / 100 / (s["price"] - s["stop"]), capital * sw.MAX_POSITION / s["price"]))
         with st.container(border=True):
-            st.markdown(f"### {s['symbol']} — القوة {s['score']}/5")
+            st.markdown(f"### {s['symbol']} — القوة {s['score']}/5" + (" — متداخلة 🧱" if s["overlap"] else ""))
             st.markdown(f"السعر **{s['price']:.2f}** | الوقف **{s['stop']:.2f}** "
                         f"({(s['stop'] / s['price'] - 1) * 100:.1f}%) | الكمية **{shares}**")
 
-    st.subheader("👀 قائمة المراقبة (قوة 4 أو 5، قريبة من المنطقة)")
+    st.subheader("👀 قائمة المراقبة (مناطق متداخلة قريبة من السعر)")
     watch = []
     for s, items in zones.items():
         price = bars[s]["Close"].iloc[-1]
         for z in items:
-            if z["score"] >= 4 and z["low"] <= price <= z["high"] * (1 + NEAR):
+            if z["overlap"] and z["low"] <= price <= z["high"] * (1 + NEAR):
                 watch.append({"الرمز": s, "القوة": f"{z['score']}/5", "السعر": f"{price:.2f}",
                               "المنطقة": f"{z['low']:.2f} - {z['high']:.2f}",
                               "متداخلة": "نعم" if z["overlap"] else "لا"})
     if watch:
         st.dataframe(pd.DataFrame(watch), use_container_width=True, hide_index=True)
     else:
-        st.write("لا يوجد سهم قريب من منطقة قوية الآن.")
+        st.write("لا يوجد سهم قريب من منطقة متداخلة الآن.")
 
     st.subheader("📈 شارت المناطق")
     with_zones = sorted(s for s, z in zones.items() if z)
@@ -335,6 +335,26 @@ def show_zones(symbols, capital, risk, cost):
         group_row("قوة 4-5", high, middle), group_row("متداخلة", t[t.overlap], middle),
         group_row("غير متداخلة", t[~t.overlap], middle), group_row("كل الصفقات", t, middle),
     ]), use_container_width=True, hide_index=True)
+
+    st.markdown("**المحفظة (5 صفقات كحد أقصى) مقابل الاحتفاظ**")
+    days_all = pd.DatetimeIndex(sorted(set().union(*[set(d.index) for d in bars.values()])))
+    days_all = days_all[days_all >= t.entry_date.min()]
+    prices = pd.DataFrame({s: d["Close"] for s, d in bars.items()}).reindex(days_all).ffill()
+    spy_hold, list_hold = benchmarks(prices, days_all)
+    rows = []
+    for name, group in [("المتداخلة", t[t.overlap]), ("كل الصفقات", t)]:
+        if group.empty:
+            continue
+        curve, taken = sw.portfolio(group.to_dict("records"), prices, days_all, risk, cost)
+        yearly, dd = sw.curve_stats(curve)
+        held = (group.exit_date - group.entry_date).dt.days.mean()
+        rows.append({"الطريقة": name, "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
+                     "صفقات المحفظة": str(taken), "أيام الاحتفاظ": f"{held:.0f}"})
+    for name, curve in [("كل أسهم القائمة احتفاظ", list_hold), ("SPY احتفاظ", spy_hold)]:
+        yearly, dd = sw.curve_stats(curve)
+        rows.append({"الطريقة": name, "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
+                     "صفقات المحفظة": "-", "أيام الاحتفاظ": "-"})
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
     checks = [("50 صفقة على الأقل بقوة 4-5", len(high) >= 50)]
     if len(high):
