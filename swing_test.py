@@ -349,7 +349,27 @@ def card(symbol, price, stop, df, capital, risk):
                             height=420)
 
 
+def open_card(t, df):
+    with st.container(border=True):
+        pct = (t["now"] / t["entry"] - 1) * 100
+        r = (t["now"] - t["entry"]) / (t["entry"] - t["stop"])
+        st.markdown(f"### {t['symbol']} 🟡 مستمرة")
+        st.markdown(f"الدخول **{t['entry']:.2f}** ({t['entry_date']:%m-%d}) | الآن **{t['now']:.2f}**")
+        st.markdown(f"الربح **{pct:+.1f}%** ({r:+.2f}R) | الوقف **{t['stop']:.2f}**")
+        if pd.notna(t["line"]):
+            st.markdown(f"خط الخروج اليومي: **{t['line']:.2f}**")
+        st.link_button("فتح في TradingView",
+                       f"https://www.tradingview.com/chart/?symbol={app.TV_CODES.get(t['symbol'], t['symbol'])}&interval=D",
+                       use_container_width=True)
+        if st.toggle("عرض الشارت اليومي", key=f"open-{t['symbol']}"):
+            components.html(app.lines_chart(df, {"used": [], "price": t["entry"], "stop": t["stop"], "target": np.nan}),
+                            height=420)
+
+
 def show_follow(data, prep, capital, risk, cost):
+    if st.button("🔄 تحديث البيانات", use_container_width=True):
+        load.clear()
+        st.rerun()
     last, trades, waiting = follow(prep, cost)
     st.caption(f"متابعة ورقية لقاعدة «{FOLLOW}» (لم تجتز الشروط، لا تدخلها بمال). آخر بيانات: {last:%Y-%m-%d}")
 
@@ -359,14 +379,20 @@ def show_follow(data, prep, capital, risk, cost):
     for s, price, stop in waiting:
         card(s, price, stop, data[s][0], capital, risk)
 
+    opened = sorted((t for t in trades if t["why"] == "مفتوحة" and t["entry_date"] >= pd.Timestamp(RECORD_START)),
+                    key=lambda t: t["entry_date"], reverse=True)
+    st.subheader(f"🟡 الصفقات المفتوحة في السجل الجديد ({len(opened)})")
+    if not opened:
+        st.write("لا توجد صفقات مفتوحة.")
+    for t in opened[:10]:
+        open_card(t, data[t["symbol"]][0])
+    if len(opened) > 10:
+        st.caption("البطاقات لأحدث 10 صفقات، والبقية في الجدول تحت.")
+
     st.subheader("📒 سجل الصفقات")
     days = st.selectbox("اعرض صفقات آخر (يوم):", [30, 60, 90], index=1)
     shown = [t for t in trades if t["entry_date"] >= last - pd.Timedelta(days=days)]
     new = [t for t in trades if t["entry_date"] >= pd.Timestamp(RECORD_START)]
-    show_stats(f"السجل الجديد (دخلت من {RECORD_START}) — هذا الذي نحكم به", new)
-    show_stats(f"آخر {days} يوماً (فيها صفقات محسوبة من الماضي) — للاطلاع", shown)
-    st.caption("النسبة من الصفقات المغلقة فقط. في أول الأيام تظهر الخسائر أسرع من الأرباح، لأن الرابحة تبقى مستمرة أطول.")
-
     choice = st.radio("الحالة:", ["الكل", "🟡 مستمرة", "✅ خرجت بربح", "❌ خسارة"], horizontal=True)
     rows = [t for t in shown if choice == "الكل" or status(t) == choice]
     if rows:
@@ -376,6 +402,10 @@ def show_follow(data, prep, capital, risk, cost):
                            "paper_lines.csv", "text/csv", use_container_width=True)
     else:
         st.write("لا توجد صفقات.")
+
+    show_stats(f"السجل الجديد (دخلت من {RECORD_START}) — هذا الذي نحكم به", new)
+    show_stats(f"آخر {days} يوماً (فيها صفقات محسوبة من الماضي) — للاطلاع", shown)
+    st.caption("النسبة من الصفقات المغلقة فقط. في أول الأيام تظهر الخسائر أسرع من الأرباح، لأن الرابحة تبقى مستمرة أطول.")
 
     older = [t for t in trades if t["why"] == "مفتوحة" and t["entry_date"] < last - pd.Timedelta(days=days)]
     if older:
