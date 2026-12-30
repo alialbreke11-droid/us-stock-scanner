@@ -13,9 +13,9 @@ COST_PCT = 0.05
 
 
 def send(text):
-    token, chat = os.environ.get("TELEGRAM_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+    token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
-        raise SystemExit("أضف TELEGRAM_TOKEN و TELEGRAM_CHAT_ID في أسرار GitHub")
+        raise SystemExit("أضف TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID في أسرار GitHub")
     data = urllib.parse.urlencode({"chat_id": chat.strip(), "text": text}).encode()
     try:
         with urllib.request.urlopen(f"https://api.telegram.org/bot{token.strip()}/sendMessage",
