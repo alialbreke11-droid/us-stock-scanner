@@ -116,11 +116,16 @@ def benchmarks(closes, index):
     return closes["SPY"].loc[index] / closes["SPY"].loc[index[0]], listed.cumprod()
 
 
-# ───────────── المناطق الأسبوعية المتداخلة ─────────────
+# ───────────── العرض والطلب: منطقة أسبوعية متداخلة مع يومية ─────────────
 
-ZONE_WEEKS = 156   # عمر المنطقة
-TOUCH_DAYS = 10    # يجب لمس المنطقة خلال آخر 10 أيام
+ZONE_WEEKS = 156   # عمر المنطقة الأسبوعية
+ZONE_DAYS = 60     # عمر المنطقة اليومية
 NEAR = 0.03        # قائمة المراقبة: ضمن 3% فوق المنطقة
+# (الاسم، هل تشترط تداخل منطقة يومية، الهدف كم ضعف ارتفاع المنطقة فوق سقفها)
+VARIANTS = [("أسبوعية + يومية | هدف ضعف المنطقة", True, 2),
+            ("أسبوعية + يومية | هدف مرة واحدة", True, 1),
+            ("أسبوعية بدون يومية | هدف ضعف المنطقة", False, 2)]
+MAIN_ZONE = VARIANTS[0][0]
 
 
 def weekly_bars(d):
@@ -128,252 +133,270 @@ def weekly_bars(d):
                                     "Close": "last", "Volume": "sum"}).dropna()
 
 
-def find_zones(w):
-    """منطقة = آخر أسبوع أحمر قبل إغلاق يكسر أعلى 10 أسابيع. تعرف بعد إغلاق أسبوع الكسر."""
-    o, h, l, c, v = (w[x].to_numpy(float) for x in ("Open", "High", "Low", "Close", "Volume"))
-    before = np.r_[c[0], c[:-1]]
-    move = np.maximum(h - l, np.maximum(abs(h - before), abs(l - before)))
-    atr = pd.Series(move).rolling(20, min_periods=10).mean().to_numpy()
-    usual = pd.Series(v).shift().rolling(20, min_periods=10).mean().to_numpy()
+def find_zones(bars):
+    """منطقة طلب = آخر شمعة حمراء قبل إغلاق يكسر أعلى 10 شموع. تعرف بعد إغلاق شمعة الكسر."""
+    o, h, l, c = (bars[x].to_numpy(float) for x in ("Open", "High", "Low", "Close"))
     zones, used = [], set()
-    for k in range(10, len(w)):
+    for k in range(10, len(bars)):
         if not c[k] > h[k - 10:k].max():
             continue
         j = next((j for j in range(k - 1, max(k - 9, -1), -1) if c[j] < o[j]), None)
-        if j is None or j in used or np.isnan(atr[j]):
+        if j is None or j in used or not h[j] > l[j]:
             continue
         used.add(j)
-        dead = next((w.index[x] for x in range(k + 1, len(w)) if c[x] < l[j]), pd.Timestamp.max)
-        zones.append({"start": w.index[j], "known": w.index[k], "dead": dead, "low": l[j], "high": h[j],
-                      "strong": bool(c[k] - h[j] > 2 * atr[j]),
-                      "volume": bool(v[j + 1:k + 1].max() >= 1.5 * usual[j + 1]) if not np.isnan(usual[j + 1]) else False})
-    return zones
+        below = np.nonzero(c[k + 1:] < l[j])[0]
+        dead = k + 1 + below[0] if len(below) else len(bars)  # تموت بإغلاق تحتها
+        zones.append((j, k, int(dead), l[j], h[j]))
+    return np.array(zones, float).reshape(-1, 5)
 
 
-def overlaps(z, alive):
-    return sum(o is not z and o["low"] <= z["high"] and o["high"] >= z["low"] for o in alive)
+def reversal_candles(d):
+    """شمعة انعكاس: مطرقة، أو ابتلاع شرائي."""
+    o, h, l, c = (d[x].to_numpy(float) for x in ("Open", "High", "Low", "Close"))
+    body, size = np.abs(c - o), h - l
+    lower = np.minimum(o, c) - l
+    hammer = (size > 0) & (lower >= 2 * body) & (lower >= 0.5 * size) & (c >= h - size / 3)
+    po, pc = np.r_[o[0], o[:-1]], np.r_[c[0], c[:-1]]
+    engulf = (pc < po) & (c > o) & (o <= pc) & (c >= po)
+    return hammer | engulf
 
 
 def zone_prepare(d):
     w = weekly_bars(d)
-    w_up, w_low = sw.heikin_lines(w)
-    d_up, _ = sw.heikin_lines(d)
-    return {"d": d, "w": w, "zones": find_zones(w), "w_low": w_low,
-            "trend": (w["Close"] > w["Close"].rolling(40).mean()).to_numpy(),
-            "cross": sw.above_prev(d["Close"].to_numpy(), d_up)}
+    return {"d": d, "weekly": find_zones(w), "daily": find_zones(d), "turn": reversal_candles(d),
+            "done": w.index.searchsorted(d.index)}  # عدد الأسابيع المغلقة قبل كل يوم
 
 
-def zone_walk(symbol, p, cost_pct):
-    """يمشي يوماً بيوم. يرجع الصفقات، وإشارة آخر يوم إن وجدت، والمناطق الحية الآن."""
-    d, w = p["d"], p["w"]
+def alive_weekly(p, i):
+    z, k = p["weekly"], p["done"][i] - 1  # آخر أسبوع مغلق
+    return z[(z[:, 1] <= k) & (z[:, 2] > k) & (k - z[:, 0] <= ZONE_WEEKS)]
+
+
+def alive_daily(p, i):
+    """المناطق اليومية المعروفة قبل شمعة اليوم i ولم تكسر."""
+    z = p["daily"]
+    return z[(z[:, 1] < i) & (z[:, 2] > i) & (i - z[:, 0] <= ZONE_DAYS)]
+
+
+def targets(low, high, mult):
+    return high * (high / low) ** mult  # ارتفاع المنطقة كنسبة، مثل الشارت اللوغاريتمي
+
+
+def setups(p, i, need_daily):
+    """المناطق التي لمستها شمعة انعكاس اليوم i."""
+    d = p["d"]
+    low, close = d["Low"].iat[i], d["Close"].iat[i]
+    daily = alive_daily(p, i)
+    found = []
+    for _, _, _, wl, wh in alive_weekly(p, i):
+        stop = wl * 0.995
+        cross = daily[(daily[:, 3] <= wh) & (daily[:, 4] >= wl)]
+        if need_daily:
+            if not len(cross):
+                continue
+            touch = np.minimum(cross[:, 4], wh).max()  # سقف الجزء المشترك
+        else:
+            if len(cross):
+                continue
+            touch = wh
+        if low <= touch and low > stop and close > wl:
+            found.append({"low": wl, "high": wh, "stop": stop, "touch": touch})
+    return sorted(found, key=lambda z: -z["high"])
+
+
+def zone_walk(symbol, p, need_daily, mult, cost_pct):
+    d = p["d"]
     o, h, l, c = (d[x].to_numpy(float) for x in ("Open", "High", "Low", "Close"))
-    dates, wdates = d.index, w.index
-    done = wdates.searchsorted(dates)  # عدد الأسابيع المغلقة قبل كل يوم
-    trades, pos, signal, state = [], None, None, {}
-    alive = []
-    for i in range(1, len(d)):
-        k = done[i] - 1  # آخر أسبوع مغلق
-        if k < 40:
-            continue
-        alive = [z for z in p["zones"] if z["known"] <= wdates[k] < z["dead"] and (k - wdates.get_loc(z["start"])) <= ZONE_WEEKS]
-        # عدد مرات اللمس
-        for z in alive:
-            s = state.setdefault(id(z), {"inside": False, "touches": 0, "last": -999})
-            inside = l[i] <= z["high"]
-            if inside:
-                if not s["inside"]:
-                    s["touches"] += 1
-                s["last"] = i
-            s["inside"] = inside
-
-        if pos:  # إدارة الصفقة
+    dates = d.index
+    trades, pos, signal = [], None, None
+    for i in range(60, len(d)):
+        if pos:
             exit_p, why = None, None
             if o[i] <= pos["stop"]:
                 exit_p, why = o[i], "وقف بفجوة"
-            elif done[i] != done[i - 1] and k >= 1:  # أول يوم بعد إغلاق الأسبوع
-                line = p["w_low"][k - 1]
-                pos["armed"] = pos["armed"] or line >= pos["entry"]
-                if pos["armed"] and w["Close"].iloc[k] < line:
-                    exit_p, why = o[i], "الخط الأسبوعي"
-            if exit_p is None and l[i] <= pos["stop"]:
+            elif o[i] >= pos["target"]:
+                exit_p, why = o[i], "الهدف بفجوة"
+            elif l[i] <= pos["stop"]:  # إذا تحقق الاثنان في يوم واحد نحسبه وقفاً
                 exit_p, why = pos["stop"], "وقف"
+            elif h[i] >= pos["target"]:
+                exit_p, why = pos["target"], "الهدف"
             if exit_p is not None:
                 trades.append(close_trade(pos, exit_p, dates[i], why, cost_pct))
                 pos = None
             continue
-
-        if not (p["cross"][i] and not p["cross"][i - 1]):
+        if not p["turn"][i]:
             continue
-        best = None
-        for z in alive:
-            s = state[id(z)]
-            stop = z["low"] * 0.995
-            if i - s["last"] > TOUCH_DAYS or not c[i] > stop or l[i - TOUCH_DAYS:i + 1].min() <= stop:
-                continue
-            flags = {"overlap": overlaps(z, alive) > 0, "strong": z["strong"], "fresh": s["touches"] == 1,
-                     "volume": z["volume"], "trend": bool(p["trend"][k])}
-            score = sum(flags.values())
-            if best is None or score > best["score"]:
-                best = {"symbol": symbol, "score": score, "overlap": flags["overlap"], "stop": stop,
-                        "low": z["low"], "high": z["high"]}
-        if best is None:
+        found = setups(p, i, need_daily)
+        if not found:
             continue
+        z = found[0]
+        goal = targets(z["low"], z["high"], mult)
+        base = {"symbol": symbol, "stop": z["stop"], "target": goal, "low": z["low"], "high": z["high"]}
         if i == len(d) - 1:
-            signal = {**best, "price": c[i], "date": dates[i]}
-        elif o[i + 1] > best["stop"]:
+            if c[i] < goal:
+                signal = {**base, "price": c[i], "date": dates[i]}
+        elif pos is None and z["stop"] < o[i + 1] < targets(z["low"], z["high"], 1):
             # يدخل بافتتاح اليوم التالي، وتدار من ذلك اليوم
-            pos = {**best, "signal": dates[i], "entry_date": dates[i + 1], "entry": o[i + 1], "armed": False,
+            pos = {**base, "signal": dates[i], "entry_date": dates[i + 1], "entry": o[i + 1],
                    "rank": c[i] / c[max(i - 126, 0)] - 1}
     if pos:
         trades.append(close_trade(pos, c[-1], dates[-1], "مفتوحة", cost_pct))
-    now = [{**z, "score": sum([overlaps(z, alive) > 0, z["strong"], state.get(id(z), {}).get("touches", 0) == 0
-                                or (state[id(z)]["touches"] == 1 and state[id(z)]["inside"]),
-                                z["volume"], bool(p["trend"][done[-1] - 1])]),
-            "overlap": overlaps(z, alive) > 0} for z in alive]
-    return trades, signal, now
+    return trades, signal
 
 
 def close_trade(pos, exit_p, date, why, cost_pct):
     entry, stop = pos["entry"], pos["stop"]
     cost = (entry + exit_p) * cost_pct / 100
-    return {"symbol": pos["symbol"], "score": pos["score"], "overlap": pos["overlap"], "signal": pos["signal"],
-            "entry_date": pos["entry_date"], "entry": entry, "stop": stop, "exit_date": date, "exit": exit_p,
-            "why": why, "rank": pos["rank"], "r": (exit_p - entry - cost) / (entry - stop),
+    return {"symbol": pos["symbol"], "signal": pos["signal"], "entry_date": pos["entry_date"], "entry": entry,
+            "stop": stop, "target": pos["target"], "exit_date": date, "exit": exit_p, "why": why,
+            "rank": pos["rank"], "r": (exit_p - entry - cost) / (entry - stop),
             "pct": (exit_p - entry - cost) / entry * 100}
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def zone_results(symbols: tuple, cost_pct: float):
     bars = load_bars(symbols)
-    trades, signals, zones = [], [], {}
+    trades = {name: [] for name, _, _ in VARIANTS}
+    signals, watch = [], []
     for s, d in bars.items():
         if s == "SPY" or len(d) < 300:
             continue
-        t, signal, now = zone_walk(s, zone_prepare(d), cost_pct)
-        trades += t
-        if signal:
-            signals.append(signal)
-        zones[s] = now
-    return trades, signals, zones
+        p = zone_prepare(d)
+        for name, need_daily, mult in VARIANTS:
+            t, signal = zone_walk(s, p, need_daily, mult, cost_pct)
+            trades[name] += t
+            if signal and name == MAIN_ZONE:
+                signals.append(signal)
+        # قائمة المراقبة: الجزء المشترك قريب تحت السعر الحالي
+        price, i = d["Close"].iat[-1], len(d) - 1
+        daily = alive_daily(p, i)
+        for _, _, _, wl, wh in alive_weekly(p, i):
+            cross = daily[(daily[:, 3] <= wh) & (daily[:, 4] >= wl)]
+            if not len(cross):
+                continue
+            top = np.minimum(cross[:, 4], wh).max()
+            bottom = max(wl, cross[:, 3].min())
+            if wl < price <= top * (1 + NEAR):
+                watch.append({"symbol": s, "price": price, "w_low": wl, "w_high": wh, "bottom": bottom, "top": top})
+    return trades, signals, watch
 
 
-def group_row(name, t, middle):
-    if t.empty:
-        return {"المجموعة": name, "الصفقات": 0}
-    return {"المجموعة": name, "الصفقات": len(t), "نسبة النجاح": f"{(t.r > 0).mean() * 100:.0f}%",
-            "متوسط R": f"{t.r.mean():+.2f}",
-            "بدون أفضل 5": f"{t.r.sort_values().iloc[:-5].mean():+.2f}" if len(t) > 5 else "-",
-            "R النصف الأول": f"{t.r[t.signal < middle].mean():+.2f}",
-            "R النصف الثاني": f"{t.r[t.signal >= middle].mean():+.2f}",
-            "متوسط % للصفقة": f"{t.pct.mean():+.2f}%"}
-
-
-def zone_chart(d, zones, symbol):
-    w = weekly_bars(d).iloc[-156:]
-    fig = go.Figure(go.Candlestick(x=w.index, open=w.Open, high=w.High, low=w.Low, close=w.Close, name=symbol))
-    for z in zones:
-        color = "green" if z["score"] >= 4 else "orange" if z["score"] == 3 else "gray"
-        fig.add_shape(type="rect", x0=max(z["start"], w.index[0]), x1=w.index[-1], y0=z["low"], y1=z["high"],
-                      fillcolor=color, opacity=0.25, line_width=0)
-        fig.add_annotation(x=w.index[-1], y=z["high"], text=f"{z['score']}/5", showarrow=False)
+def zone_chart(d, symbol, cost_pct):
+    p = zone_prepare(d)
+    part = d.iloc[-180:]
+    fig = go.Figure(go.Candlestick(x=part.index, open=part.Open, high=part.High, low=part.Low,
+                                   close=part.Close, name=symbol))
+    i, price = len(d) - 1, d["Close"].iat[-1]
+    weekly = sorted((z for z in alive_weekly(p, i) if z[3] < price), key=lambda z: -z[4])[:2]
+    for n, (_, _, _, low, high) in enumerate(weekly):
+        fig.add_shape(type="rect", x0=part.index[0], x1=part.index[-1], y0=low, y1=high,
+                      fillcolor="green", opacity=0.15, line_width=0)
+        for _, _, _, dl, dh in alive_daily(p, i):
+            if dl <= high and dh >= low:
+                fig.add_shape(type="rect", x0=part.index[0], x1=part.index[-1], y0=dl, y1=dh,
+                              fillcolor="blue", opacity=0.2, line_width=0)
+        if n == 0:
+            for mult in (1, 2):
+                goal = targets(low, high, mult)
+                fig.add_shape(type="line", x0=part.index[0], x1=part.index[-1], y0=goal, y1=goal,
+                              line=dict(color="teal", width=1))
     fig.update_layout(height=430, margin=dict(l=0, r=0, t=10, b=0), xaxis_rangeslider_visible=False,
-                      showlegend=False, dragmode=False)
+                      showlegend=False, dragmode=False, yaxis_type="log")
     st.plotly_chart(fig, use_container_width=True)
 
 
 def show_zones(symbols, capital, risk, cost):
-    st.caption("النقاط: تداخل، انطلاقة قوية، لم تلمس من قبل، حجم عالٍ، اتجاه صاعد. "
-               "دخول: لمس المنطقة ثم إغلاق يومي فوق خط الهايكي. وقف تحت المنطقة. "
-               "خروج: إغلاق أسبوعي تحت خط الهايكي الأسبوعي بعد ارتفاعه فوق الدخول.")
+    st.caption("منطقة طلب أسبوعية متداخلة مع يومية، ثم شمعة انعكاس (مطرقة أو ابتلاع) تلمسها. "
+               "الدخول بافتتاح اليوم التالي، الوقف تحت المنطقة الأسبوعية، والهدف ضعف ارتفاعها فوق سقفها.")
     with st.spinner("جاري حساب المناطق على 10 سنوات (قد يأخذ دقيقتين)..."):
-        trades, signals, zones = zone_results(symbols, cost)
+        trades, signals, watch = zone_results(symbols, cost)
         bars = load_bars(symbols)
-    if not zones:
+    if not bars:
         st.error("تعذر تحميل البيانات، حاول بعد قليل.")
         return
 
     st.subheader("🆕 إشارات آخر إغلاق يومي")
     if not signals:
         st.write("لا توجد اليوم.")
-    for s in sorted(signals, key=lambda s: -s["score"]):
-        shares = int(min(capital * risk / 100 / (s["price"] - s["stop"]), capital * sw.MAX_POSITION / s["price"]))
+    for s in signals:
+        risk_share = s["price"] - s["stop"]
+        shares = int(min(capital * risk / 100 / risk_share, capital * sw.MAX_POSITION / s["price"]))
         with st.container(border=True):
-            st.markdown(f"### {s['symbol']} — القوة {s['score']}/5" + (" — متداخلة 🧱" if s["overlap"] else ""))
-            st.markdown(f"السعر **{s['price']:.2f}** | الوقف **{s['stop']:.2f}** "
-                        f"({(s['stop'] / s['price'] - 1) * 100:.1f}%) | الكمية **{shares}**")
+            st.markdown(f"### {s['symbol']}")
+            st.markdown(f"السعر **{s['price']:.2f}** | الوقف **{s['stop']:.2f}** | الهدف **{s['target']:.2f}** "
+                        f"| العائد للمخاطرة **{(s['target'] - s['price']) / risk_share:.1f}** | الكمية **{shares}**")
 
-    st.subheader("👀 قائمة المراقبة (مناطق متداخلة قريبة من السعر)")
-    watch = []
-    for s, items in zones.items():
-        price = bars[s]["Close"].iloc[-1]
-        for z in items:
-            if z["overlap"] and z["low"] <= price <= z["high"] * (1 + NEAR):
-                watch.append({"الرمز": s, "القوة": f"{z['score']}/5", "السعر": f"{price:.2f}",
-                              "المنطقة": f"{z['low']:.2f} - {z['high']:.2f}",
-                              "متداخلة": "نعم" if z["overlap"] else "لا"})
+    st.subheader("👀 قائمة المراقبة (ننتظر شمعة انعكاس)")
     if watch:
-        st.dataframe(pd.DataFrame(watch), use_container_width=True, hide_index=True)
+        watch = sorted(watch, key=lambda w: w["price"] / w["top"])
+        st.dataframe(pd.DataFrame([{
+            "الرمز": w["symbol"], "السعر": f"{w['price']:.2f}",
+            "المنطقة المشتركة": f"{w['bottom']:.2f} - {w['top']:.2f}",
+            "الأسبوعية": f"{w['w_low']:.2f} - {w['w_high']:.2f}",
+            "الهدف": f"{targets(w['w_low'], w['w_high'], 2):.2f}"} for w in watch]),
+            use_container_width=True, hide_index=True)
     else:
         st.write("لا يوجد سهم قريب من منطقة متداخلة الآن.")
 
     st.subheader("📈 شارت المناطق")
-    with_zones = sorted(s for s, z in zones.items() if z)
-    if with_zones:
-        first = watch[0]["الرمز"] if watch else with_zones[0]
-        symbol = st.selectbox("السهم:", with_zones, index=with_zones.index(first))
-        zone_chart(bars[symbol], zones[symbol], symbol)
+    names = sorted(s for s in bars if s != "SPY" and len(bars[s]) >= 300)
+    if names:
+        first = watch[0]["symbol"] if watch else names[0]
+        symbol = st.selectbox("السهم:", names, index=names.index(first))
+        zone_chart(bars[symbol], symbol, cost)
+        st.caption("الأخضر أسبوعية، الأزرق يومية، والخطان هدف مرة وضعف للمنطقة الأقرب.")
 
-    st.subheader("🧪 هل نقاط القوة تفيد فعلاً؟")
-    if not trades:
+    st.subheader("🧪 الاختبار التاريخي")
+    tables = {name: pd.DataFrame(t) for name, t in trades.items() if t}
+    if not tables:
         st.write("لا توجد صفقات تاريخية.")
         return
-    t = pd.DataFrame(trades)
-    middle = t.signal.min() + (t.signal.max() - t.signal.min()) / 2
-    weak, high = t[t.score <= 2], t[t.score >= 4]
-    st.dataframe(pd.DataFrame([
-        group_row("قوة 0-2", weak, middle), group_row("قوة 3", t[t.score == 3], middle),
-        group_row("قوة 4-5", high, middle), group_row("متداخلة", t[t.overlap], middle),
-        group_row("غير متداخلة", t[~t.overlap], middle), group_row("كل الصفقات", t, middle),
-    ]), use_container_width=True, hide_index=True)
-
-    st.markdown("**المحفظة (5 صفقات كحد أقصى) مقابل الاحتفاظ**")
-    days_all = pd.DatetimeIndex(sorted(set().union(*[set(d.index) for d in bars.values()])))
-    days_all = days_all[days_all >= t.entry_date.min()]
-    prices = pd.DataFrame({s: d["Close"] for s, d in bars.items()}).reindex(days_all).ffill()
-    spy_hold, list_hold = benchmarks(prices, days_all)
-    rows = []
-    for name, group in [("المتداخلة", t[t.overlap]), ("كل الصفقات", t)]:
-        if group.empty:
-            continue
-        curve, taken = sw.portfolio(group.to_dict("records"), prices, days_all, risk, cost)
+    start = min(t.entry_date.min() for t in tables.values())
+    days = pd.DatetimeIndex(sorted(set().union(*[set(d.index) for d in bars.values()])))
+    days = days[days >= start]
+    prices = pd.DataFrame({s: d["Close"] for s, d in bars.items()}).reindex(days).ffill()
+    middle = days[len(days) // 2]
+    rows, money, drawdown = [], [], {}
+    for name, t in tables.items():
+        closed = t[t.why != "مفتوحة"]
+        rows.append({**group_row(name, t, middle),
+                     "وصلت الهدف": f"{closed.why.str.startswith('الهدف').mean() * 100:.0f}%" if len(closed) else "-",
+                     "أيام الاحتفاظ": f"{(t.exit_date - t.entry_date).dt.days.mean():.0f}"})
+        curve, taken = sw.portfolio(t.to_dict("records"), prices, days, risk, cost)
         yearly, dd = sw.curve_stats(curve)
-        held = (group.exit_date - group.entry_date).dt.days.mean()
-        rows.append({"الطريقة": name, "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
-                     "صفقات المحفظة": str(taken), "أيام الاحتفاظ": f"{held:.0f}"})
+        drawdown[name] = dd
+        money.append({"الطريقة": name, "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
+                      "صفقات المحفظة": str(taken)})
+    spy_hold, list_hold = benchmarks(prices, days)
     for name, curve in [("كل أسهم القائمة احتفاظ", list_hold), ("SPY احتفاظ", spy_hold)]:
         yearly, dd = sw.curve_stats(curve)
-        rows.append({"الطريقة": name, "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
-                     "صفقات المحفظة": "-", "أيام الاحتفاظ": "-"})
+        money.append({"الطريقة": name, "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
+                      "صفقات المحفظة": "-"})
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.markdown("**المحفظة (5 صفقات كحد أقصى) مقابل الاحتفاظ**")
+    st.dataframe(pd.DataFrame(money), use_container_width=True, hide_index=True)
 
-    checks = [("50 صفقة على الأقل بقوة 4-5", len(high) >= 50)]
-    if len(high):
-        checks += [("متوسط R بعد التكلفة +0.15", high.r.mean() >= 0.15),
-                   ("النصفان موجبان", high.r[high.signal < middle].mean() > 0 and high.r[high.signal >= middle].mean() > 0),
-                   ("القوية أربح من الضعيفة (0-2)", len(weak) > 0 and high.r.mean() > weak.r.mean())]
-        calendar = pd.DatetimeIndex(sorted(set().union(*[set(d.index) for d in bars.values()])))
-        calendar = calendar[calendar >= t.entry_date.min()]
-        closes = pd.DataFrame({s: d["Close"] for s, d in bars.items()}).reindex(calendar).ffill()
-        curve, taken = sw.portfolio(high.to_dict("records"), closes, calendar, risk, cost)
-        yearly, dd = sw.curve_stats(curve)
-        checks.append(("تراجع المحفظة 10% أو أقل", dd <= 10))
-        st.write(f"محفظة صفقات 4-5: العائد سنوياً **{yearly:+.1f}%**، أقصى تراجع **{dd:.1f}%**، صفقات {taken}")
+    t = tables.get(MAIN_ZONE)
+    if t is None:
+        st.write("لا توجد صفقات للطريقة الأساسية.")
+        return
+    checks = [("50 صفقة على الأقل", len(t) >= 50), ("متوسط R بعد التكلفة +0.15", t.r.mean() >= 0.15),
+              ("النصفان موجبان", t.r[t.signal < middle].mean() > 0 and t.r[t.signal >= middle].mean() > 0),
+              ("تراجع المحفظة 10% أو أقل", drawdown[MAIN_ZONE] <= 10)]
     st.markdown(f"### {'✅ اجتازت' if all(ok for _, ok in checks) else '❌ لم تجتز'} الشروط")
     for name, ok in checks:
         st.write(f"{'✅' if ok else '❌'} {name}")
     st.caption("قائمة الأسهم اختيرت من شركات نجحت، لذلك النتائج التاريخية أعلى من الواقع.")
-    st.download_button("⬇️ تنزيل صفقات المناطق", t.to_csv(index=False).encode("utf-8-sig"),
+    st.download_button("⬇️ تنزيل الصفقات", t.to_csv(index=False).encode("utf-8-sig"),
                        "zone_trades.csv", "text/csv", use_container_width=True)
+
+
+def group_row(name, t, middle):
+    return {"الطريقة": name, "الصفقات": len(t), "نسبة النجاح": f"{(t.r > 0).mean() * 100:.0f}%",
+            "متوسط R": f"{t.r.mean():+.2f}",
+            "بدون أفضل 5": f"{t.r.sort_values().iloc[:-5].mean():+.2f}" if len(t) > 5 else "-",
+            "R النصف الأول": f"{t.r[t.signal < middle].mean():+.2f}",
+            "R النصف الثاني": f"{t.r[t.signal >= middle].mean():+.2f}"}
 
 
 def show_momentum(symbols, capital, cost):
@@ -440,9 +463,9 @@ def show_momentum(symbols, capital, cost):
 
 
 def main():
-    st.set_page_config(page_title="المناطق الأسبوعية", page_icon="🧱", layout="wide")
+    st.set_page_config(page_title="العرض والطلب", page_icon="🧱", layout="wide")
     st.markdown("<style>.block-container{direction:rtl;text-align:right}</style>", unsafe_allow_html=True)
-    st.title("🧱 المناطق الأسبوعية والزخم")
+    st.title("🧱 العرض والطلب والزخم")
     with st.sidebar:
         capital = st.number_input("رأس المال ($)", 500.0, 10_000_000.0, 10_000.0, 500.0)
         risk = st.number_input("المخاطرة لكل صفقة (%)", 0.1, 2.0, 0.5, 0.05)
@@ -452,7 +475,7 @@ def main():
             load_bars.clear()
             zone_results.clear()
     symbols = tuple(dict.fromkeys([s.strip().upper() for s in text.split(",") if s.strip()] + ["SPY"]))
-    tab_zones, tab_momentum = st.tabs(["🧱 المناطق الأسبوعية", "📅 الزخم الشهري"])
+    tab_zones, tab_momentum = st.tabs(["🧱 العرض والطلب", "📅 الزخم الشهري"])
     with tab_zones:
         show_zones(symbols, capital, risk, cost)
     with tab_momentum:
