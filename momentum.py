@@ -1,21 +1,31 @@
 """
-تبويبان: المناطق الأسبوعية المتداخلة، واختبار الزخم الشهري.
-
-اختبار الزخم الشهري: شراء أقوى 5 أسهم وتبديلها أول كل شهر، وكاش إذا ضعف السوق.
-القواعد ثابتة قبل رؤية النتائج. الترتيب من إغلاق الشهر السابق، والتنفيذ بافتتاح أول يوم.
+العرض والطلب: منطقة طلب أسبوعية + شمعة انعكاس، بطريقتين:
+1) قوية SMC: متداخلة مع يومية، درجة A أو B، ولمست مرة واحدة كحد أقصى.
+2) أسبوعية بدون يومية.
+الأهداف: ارتفاع المنطقة فوق سقفها مرة ومرتين وثلاثاً، ويباع ثلث عند كل هدف.
 """
+import json
+
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 import yfinance as yf
 
 import app  # قائمة الأسهم
-import swing_test as sw  # الهايكي وحساب المحفظة
+import swing_test as sw  # إحصاءات المحفظة
 
-TOP = 5
-LOOKBACK = 126   # 6 أشهر
-MARKET_MA = 200
+LOOKBACK = 126
+ZONE_WEEKS = 156   # عمر المنطقة الأسبوعية
+ZONE_DAYS = 60     # عمر المنطقة اليومية
+NEAR = 0.03        # المراقبة: ضمن 3% فوق المنطقة
+SMC, WEEKLY = "قوية SMC", "أسبوعية بدون يومية"
+METHODS = {SMC: (True, True), WEEKLY: (False, False)}  # (تشترط يومية، قوية فقط)
+THIRDS, FULL = "ثلث عند كل هدف", "الكل عند هدف 2"
+RECORD_START = "2026-12-30"   # السجل الورقي يحسب من هذا التاريخ
+EARNINGS_DAYS = 14   # تحذير إذا كان إعلان الأرباح خلالها
+GRADES = "ABCD"
+FEATURES = ["سحب سيولة", "CHOCH", "كسر هيكل", "اندفاع قوي", "FVG", "خصم", "مع الترند", "قاعدة نظيفة"]
 
 
 def symbol_list():
@@ -23,9 +33,13 @@ def symbol_list():
     return [s for s in dict.fromkeys(both) if s not in ("SPX", "NDX", "SPY", "QQQ")]
 
 
+def riyadh_now():
+    return pd.Timestamp.now(tz="Asia/Riyadh")
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_bars(symbols: tuple) -> dict:
-    """شموع يومية مغلقة لعشر سنوات."""
+def load_bars(symbols: tuple):
+    """شموع يومية مغلقة لعشر سنوات، مع وقت التحميل بتوقيت الرياض."""
     out = {}
     now = pd.Timestamp.now(tz="America/New_York")
     for k in range(0, len(symbols), 20):
@@ -41,96 +55,30 @@ def load_bars(symbols: tuple) -> dict:
                 df.index = df.index.tz_localize(None)
             if len(df) and df.index[-1].date() == now.date() and now.hour < 16:
                 df = df.iloc[:-1]
-            if len(df) > LOOKBACK:
+            if len(df) >= 300:
                 out[s] = df
+    return out, f"{riyadh_now():%Y-%m-%d %H:%M}"
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def live_prices(symbols: tuple) -> dict:
+    """آخر سعر متاح من Yahoo (قد يتأخر دقائق)."""
+    out = {}
+    if not symbols:
+        return out
+    try:
+        raw = yf.download(list(symbols), period="1d", interval="5m", group_by="ticker",
+                          auto_adjust=True, progress=False, threads=True)
+    except Exception:
+        return out
+    for s in symbols:
+        try:
+            close = raw[s]["Close"].dropna()
+        except KeyError:
+            continue
+        if len(close):
+            out[s] = float(close.iloc[-1])
     return out
-
-
-def load(symbols: tuple):
-    """جدولا الافتتاح والإغلاق لاختبار الزخم."""
-    bars = load_bars(symbols)
-    return (pd.DataFrame({s: d["Open"] for s, d in bars.items()}).sort_index(),
-            pd.DataFrame({s: d["Close"] for s, d in bars.items()}).sort_index())
-
-
-def run(opens, closes, cost_pct):
-    """يرجع منحنى الاستراتيجية، والصفقات، والمراكز الحالية، وعدد أشهر الكاش."""
-    spy = closes["SPY"]
-    ma = spy.rolling(MARKET_MA).mean()
-    stocks = closes.drop(columns="SPY")
-    strength = stocks / stocks.shift(LOOKBACK) - 1
-    value = stocks.ffill()
-    days = closes.index
-    start = next((i for i in range(1, len(days))
-                  if days[i].month != days[i - 1].month and not np.isnan(ma.iloc[i - 1])), None)
-    if start is None:
-        return None
-    cost = cost_pct / 100
-    cash, held, curve, trades = 1.0, {}, [], []
-    months = cash_months = 0
-    for i in range(start, len(days)):
-        if days[i].month != days[i - 1].month:
-            months += 1
-            prev = i - 1  # كل القرار من بيانات اليوم السابق
-            if spy.iloc[prev] > ma.iloc[prev]:
-                wanted = list(strength.iloc[prev].dropna().nlargest(TOP).index)
-            else:
-                wanted = []
-                cash_months += 1
-            for s in list(held):
-                if s in wanted:
-                    continue
-                price = opens[s].iloc[i]
-                if np.isnan(price):
-                    price = value[s].iloc[prev]
-                pos = held.pop(s)
-                cash += pos["shares"] * price * (1 - cost)
-                trades.append({"symbol": s, "entry_date": pos["date"], "entry": pos["price"],
-                               "exit_date": days[i], "exit": price,
-                               "pct": (price * (1 - cost) / (pos["price"] * (1 + cost)) - 1) * 100})
-            equity = cash + sum(p["shares"] * value[s].iloc[prev] for s, p in held.items())
-            new = [s for s in wanted if s not in held and not np.isnan(opens[s].iloc[i])]
-            for n, s in enumerate(new):
-                money = min(equity / TOP, cash / (len(new) - n))
-                price = opens[s].iloc[i]
-                held[s] = {"shares": money / (price * (1 + cost)), "price": price, "date": days[i]}
-                cash -= money
-        curve.append(cash + sum(p["shares"] * value[s].iloc[i] for s, p in held.items()))
-    now = [{"symbol": s, "entry_date": p["date"], "entry": p["price"], "now": value[s].iloc[-1]}
-           for s, p in held.items()]
-    return pd.Series(curve, index=days[start:]), trades, now, months, cash_months
-
-
-def stats(curve):
-    years = (curve.index[-1] - curve.index[0]).days / 365.25
-    yearly = (curve.iloc[-1] / curve.iloc[0]) ** (1 / years) - 1
-    drawdown = (1 - curve / curve.cummax()).max()
-    monthly = curve.groupby(curve.index.to_period("M")).last().pct_change().dropna()
-    return yearly * 100, drawdown * 100, monthly.min() * 100
-
-
-def benchmarks(closes, index):
-    stocks = closes.drop(columns="SPY")
-    listed = (1 + stocks.pct_change(fill_method=None).mean(axis=1).fillna(0)).loc[index]
-    listed.iloc[0] = 1
-    return closes["SPY"].loc[index] / closes["SPY"].loc[index[0]], listed.cumprod()
-
-
-# ───────────── العرض والطلب: منطقة أسبوعية متداخلة مع يومية ─────────────
-
-ZONE_WEEKS = 156   # عمر المنطقة الأسبوعية
-ZONE_DAYS = 60     # عمر المنطقة اليومية
-NEAR = 0.03        # قائمة المراقبة: ضمن 3% فوق المنطقة
-# (الاسم، هل تشترط تداخل منطقة يومية، الهدف كم ضعف ارتفاع المنطقة فوق سقفها)
-# (الاسم، تداخل يومي، مضاعف الهدف، قوية SMC فقط: درجة A أو B ولمست مرة واحدة كحد أقصى)
-VARIANTS = [("أسبوعية + يومية | قوية SMC", True, 2, True),
-            ("أسبوعية + يومية | كل المناطق", True, 2, False),
-            ("أسبوعية + يومية | هدف مرة واحدة", True, 1, False),
-            ("أسبوعية بدون يومية | كل المناطق", False, 2, False)]
-MAIN_ZONE = VARIANTS[0][0]
-ALL_ZONE = VARIANTS[1][0]
-GRADES = "ABCD"
-FEATURES = ["سحب سيولة", "CHOCH", "كسر هيكل", "اندفاع قوي", "FVG", "خصم", "مع الترند", "قاعدة نظيفة"]
 
 
 def weekly_bars(d):
@@ -259,24 +207,46 @@ def setups(p, i, need_daily, strong):
     return sorted(found, key=lambda z: -z["high"])
 
 
-def zone_walk(symbol, p, need_daily, mult, strong, cost_pct):
+@st.cache_data(ttl=43200, show_spinner=False)
+def earnings_date(symbol):
+    """موعد إعلان الأرباح القادم من Yahoo، أو None إذا لم يتوفر."""
+    try:
+        found = (yf.Ticker(symbol).calendar or {}).get("Earnings Date") or []
+        today = riyadh_now().tz_localize(None).normalize()
+        coming = sorted(d for d in map(pd.Timestamp, found) if d >= today)
+    except Exception:
+        return None
+    return coming[0] if coming else None
+
+
+def earnings_note(symbol):
+    """(قريب؟، النص) حسب موعد الأرباح."""
+    date = earnings_date(symbol)
+    if date is None:
+        return False, "موعد إعلان الأرباح غير متوفر، تأكد منه بنفسك."
+    left = (date - riyadh_now().tz_localize(None).normalize()).days
+    text = f"إعلان الأرباح {date:%Y-%m-%d} (بعد {left} يوم)"
+    if left <= EARNINGS_DAYS:
+        return True, f"⚠️ {text}. قد يقفز السعر ويتخطى الوقف."
+    return False, f"📅 {text}"
+
+
+def levels(z):
+    return [targets(z["low"], z["high"], m) for m in (1, 2, 3)]
+
+
+def walk(symbol, p, method, exit_mode, cost_pct):
+    """يرجع الصفقات وإشارة آخر يوم إن وجدت."""
     d = p["d"]
     o, h, l, c = (d[x].to_numpy(float) for x in ("Open", "High", "Low", "Close"))
     dates = d.index
+    need_daily, strong = METHODS[method]
     trades, pos, signal = [], None, None
     for i in range(60, len(d)):
         if pos:
-            exit_p, why = None, None
-            if o[i] <= pos["stop"]:
-                exit_p, why = o[i], "وقف بفجوة"
-            elif o[i] >= pos["target"]:
-                exit_p, why = o[i], "الهدف بفجوة"
-            elif l[i] <= pos["stop"]:  # إذا تحقق الاثنان في يوم واحد نحسبه وقفاً
-                exit_p, why = pos["stop"], "وقف"
-            elif h[i] >= pos["target"]:
-                exit_p, why = pos["target"], "الهدف"
-            if exit_p is not None:
-                trades.append(close_trade(pos, exit_p, dates[i], why, cost_pct))
+            manage(pos, o[i], h[i], l[i], dates[i])
+            if pos["left"] < 1e-9:
+                trades.append(finish(pos, c[-1], cost_pct))
                 pos = None
             continue
         if not p["turn"][i]:
@@ -285,271 +255,353 @@ def zone_walk(symbol, p, need_daily, mult, strong, cost_pct):
         if not found:
             continue
         z = found[0]
-        goal = targets(z["low"], z["high"], mult)
-        base = {"symbol": symbol, "stop": z["stop"], "target": goal, "low": z["low"], "high": z["high"],
-                "grade": z["grade"], "touches": z["touches"], "features": z["features"]}
+        base = {"symbol": symbol, "method": method, "stop": z["stop"], "low": z["low"], "high": z["high"],
+                "targets": levels(z), "grade": z["grade"], "touches": z["touches"], "features": z["features"]}
         if i == len(d) - 1:
-            if c[i] < goal:
+            if z["stop"] < c[i] < base["targets"][0]:
                 signal = {**base, "price": c[i], "date": dates[i]}
-        elif pos is None and z["stop"] < o[i + 1] < targets(z["low"], z["high"], 1):
-            # يدخل بافتتاح اليوم التالي، وتدار من ذلك اليوم
+        elif z["stop"] < o[i + 1] < base["targets"][0]:
+            # الدخول بافتتاح اليوم التالي. الأجزاء: (رقم الهدف، نسبة البيع)
+            plan = [(0, 1 / 3), (1, 1 / 3), (2, 1 / 3)] if exit_mode == THIRDS else [(1, 1.0)]
             pos = {**base, "signal": dates[i], "entry_date": dates[i + 1], "entry": o[i + 1],
+                   "plan": plan, "left": 1.0, "legs": [], "hit": 0, "stopped": False,
                    "rank": c[i] / c[max(i - 126, 0)] - 1}
     if pos:
-        trades.append(close_trade(pos, c[-1], dates[-1], "مفتوحة", cost_pct))
+        trades.append(finish(pos, c[-1], cost_pct))
     return trades, signal
 
 
-def close_trade(pos, exit_p, date, why, cost_pct):
+def manage(pos, o, h, l, date):
+    """يوم واحد من عمر الصفقة. إذا تحقق الوقف وهدف في نفس اليوم نحسب الوقف."""
+    def sell(price, part):
+        pos["legs"].append((date, price, part))
+        pos["left"] -= part
+
+    def take(price_of):
+        while pos["plan"] and price_of(pos["targets"][pos["plan"][0][0]]) is not None:
+            number, part = pos["plan"].pop(0)
+            sell(price_of(pos["targets"][number]), part)
+            pos["hit"] = number + 1
+
+    if o <= pos["stop"]:
+        pos["stopped"] = True
+        sell(o, pos["left"])
+        return
+    take(lambda goal: o if o >= goal else None)
+    if pos["left"] > 1e-9 and l <= pos["stop"]:
+        pos["stopped"] = True
+        sell(pos["stop"], pos["left"])
+    elif pos["left"] > 1e-9:
+        take(lambda goal: goal if h >= goal else None)
+
+
+def finish(pos, last_close, cost_pct):
     entry, stop = pos["entry"], pos["stop"]
-    cost = (entry + exit_p) * cost_pct / 100
-    return {"symbol": pos["symbol"], "grade": pos["grade"], "touches": pos["touches"],
-            "features": pos["features"], "signal": pos["signal"], "entry_date": pos["entry_date"], "entry": entry,
-            "stop": stop, "target": pos["target"], "exit_date": date, "exit": exit_p, "why": why,
-            "rank": pos["rank"], "r": (exit_p - entry - cost) / (entry - stop),
-            "pct": (exit_p - entry - cost) / entry * 100}
+    opened = pos["left"] > 1e-9
+    parts = [(price, part) for _, price, part in pos["legs"]]
+    if opened:
+        parts.append((last_close, pos["left"]))
+    gain = sum(part * (price - entry - (entry + price) * cost_pct / 100) for price, part in parts)
+    keys = ("symbol", "method", "signal", "entry_date", "entry", "stop", "low", "high", "targets",
+            "grade", "touches", "features", "hit", "left", "legs", "rank", "stopped")
+    return {**{k: pos[k] for k in keys}, "open": opened,
+            "exit_date": pd.NaT if opened else pos["legs"][-1][0],
+            "exit": sum(price * part for price, part in parts),
+            "r": gain / (entry - stop), "pct": gain / entry * 100}
+
+
+def portfolio(trades, prices, risk_pct, cost_pct):
+    """حد أقصى 5 صفقات، والحجم من المخاطرة، مع البيع على أجزاء."""
+    by_entry = {}
+    for t in trades:
+        by_entry.setdefault(t["entry_date"], []).append(t)
+    cash, equity, held, curve, taken = 1.0, 1.0, {}, [], 0
+    fee = cost_pct / 100
+    for day in prices.index:
+        for t in sorted(by_entry.get(day, []), key=lambda t: -np.nan_to_num(t["rank"])):
+            if len(held) >= sw.SLOTS or t["symbol"] in held:
+                continue
+            shares = min(equity * risk_pct / 100 / (t["entry"] - t["stop"]),
+                         equity * sw.MAX_POSITION / t["entry"], cash / (t["entry"] * (1 + fee)))
+            if shares <= 0:
+                continue
+            cash -= shares * t["entry"] * (1 + fee)
+            held[t["symbol"]] = [shares, t, 0, 1.0]  # الكمية، الصفقة، الجزء التالي، المتبقي
+            taken += 1
+        for s, item in list(held.items()):
+            shares, t, k, left = item
+            while k < len(t["legs"]) and t["legs"][k][0] <= day:
+                _, price, part = t["legs"][k]
+                cash += shares * part * price * (1 - fee)
+                left -= part
+                k += 1
+            if left < 1e-9:
+                del held[s]
+            else:
+                item[2], item[3] = k, left
+        equity = cash + sum(sh * left * prices.at[day, s] for s, (sh, _, _, left) in held.items())
+        curve.append(equity)
+    return pd.Series(curve, index=prices.index), taken
+
+
+def watch_zones(symbol, p, method):
+    """أقرب منطقة تنتظر شمعة انعكاس لهذه الطريقة."""
+    d = p["d"]
+    price, i = d["Close"].iat[-1], len(d) - 1
+    need_daily, strong = METHODS[method]
+    daily = alive_daily(p, i)
+    best = None
+    for z in alive_weekly(p, i):
+        wl, wh = z[3], z[4]
+        cross = daily[(daily[:, 3] <= wh) & (daily[:, 4] >= wl)]
+        if need_daily != bool(len(cross)):
+            continue
+        top = np.minimum(cross[:, 4], wh).max() if need_daily else wh
+        if not wl < price <= top * (1 + NEAR):
+            continue
+        used = earlier_touches(p, z, i)
+        if strong and (z[5] > 1 or used > 1):
+            continue
+        item = {"symbol": symbol, "method": method, "low": wl, "high": wh, "stop": wl * 0.995, "top": top,
+                "grade": GRADES[int(z[5])], "touches": used, "features": describe(z)}
+        item["targets"] = levels(item)
+        if best is None or item["top"] > best["top"]:
+            best = item
+    return best
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def zone_results(symbols: tuple, cost_pct: float):
-    bars = load_bars(symbols)
-    trades = {v[0]: [] for v in VARIANTS}
+def results(symbols: tuple, cost_pct: float):
+    bars, loaded = load_bars(symbols)
+    trades = {(m, e): [] for m in METHODS for e in (THIRDS, FULL)}
     signals, watch = [], []
     for s, d in bars.items():
-        if s == "SPY" or len(d) < 300:
+        if s == "SPY":
             continue
         p = zone_prepare(d)
-        for name, need_daily, mult, strong in VARIANTS:
-            t, signal = zone_walk(s, p, need_daily, mult, strong, cost_pct)
-            trades[name] += t
-            if signal and name == ALL_ZONE:
+        for method, exit_mode in trades:
+            found, signal = walk(s, p, method, exit_mode, cost_pct)
+            trades[method, exit_mode] += found
+            if signal and exit_mode == THIRDS:
                 signals.append(signal)
-        # قائمة المراقبة: الجزء المشترك قريب تحت السعر الحالي
-        price, i = d["Close"].iat[-1], len(d) - 1
-        daily = alive_daily(p, i)
-        for z in alive_weekly(p, i):
-            wl, wh = z[3], z[4]
-            cross = daily[(daily[:, 3] <= wh) & (daily[:, 4] >= wl)]
-            if not len(cross):
-                continue
-            top = np.minimum(cross[:, 4], wh).max()
-            bottom = max(wl, cross[:, 3].min())
-            if wl < price <= top * (1 + NEAR):
-                watch.append({"symbol": s, "grade": GRADES[int(z[5])], "touches": earlier_touches(p, z, i),
-                              "features": describe(z), "price": price, "w_low": wl, "w_high": wh, "bottom": bottom, "top": top})
+        for method in METHODS:
+            item = watch_zones(s, p, method)
+            if item:
+                watch.append(item)
     return trades, signals, watch
 
 
-def zone_chart(d, symbol, cost_pct):
-    p = zone_prepare(d)
-    part = d.iloc[-180:]
-    fig = go.Figure(go.Candlestick(x=part.index, open=part.Open, high=part.High, low=part.Low,
-                                   close=part.Close, name=symbol))
-    i, price = len(d) - 1, d["Close"].iat[-1]
-    weekly = sorted((z for z in alive_weekly(p, i) if z[3] < price), key=lambda z: -z[4])[:2]
-    for n, z in enumerate(weekly):
-        low, high = z[3], z[4]
-        fig.add_annotation(x=part.index[-1], y=np.log10(high), text=GRADES[int(z[5])], showarrow=False)
-        fig.add_shape(type="rect", x0=part.index[0], x1=part.index[-1], y0=low, y1=high,
-                      fillcolor="green", opacity=0.15, line_width=0)
-        for row in alive_daily(p, i):
-            dl, dh = row[3], row[4]
-            if dl <= high and dh >= low:
-                fig.add_shape(type="rect", x0=part.index[0], x1=part.index[-1], y0=dl, y1=dh,
-                              fillcolor="blue", opacity=0.2, line_width=0)
-        if n == 0:
-            for mult in (1, 2):
-                goal = targets(low, high, mult)
-                fig.add_shape(type="line", x0=part.index[0], x1=part.index[-1], y0=goal, y1=goal,
-                              line=dict(color="teal", width=1))
-    fig.update_layout(height=430, margin=dict(l=0, r=0, t=10, b=0), xaxis_rangeslider_visible=False,
-                      showlegend=False, dragmode=False, yaxis_type="log")
-    st.plotly_chart(fig, use_container_width=True)
+def chart(df, item, marks=()):
+    """نفس شارت البطاقات السابقة، مع الأهداف الثلاثة وحدود المنطقة."""
+    view = df.tail(180)
+    stamp = lambda t: int(t.timestamp())
+    candles = [{"time": stamp(t), "open": float(o), "high": float(h), "low": float(lo), "close": float(c)}
+               for t, o, h, lo, c in zip(view.index, view["Open"], view["High"], view["Low"], view["Close"])]
+    lines = [{"price": float(price), "title": title, "color": color, "style": style} for price, title, color, style in
+             [(item["entry_line"], item["entry_title"], "#94a3b8", 0), (item["stop"], "الوقف", "#ef4444", 0),
+              (item["targets"][0], "هدف 1", "#22c55e", 0), (item["targets"][1], "هدف 2", "#16a34a", 0),
+              (item["targets"][2], "هدف 3", "#15803d", 0), (item["high"], "سقف المنطقة", "#38bdf8", 2),
+              (item["low"], "قاع المنطقة", "#38bdf8", 2)]]
+    shown = [{"time": stamp(t), "text": text, "color": "#facc15", "shape": "arrowUp", "position": "belowBar"}
+             for t, text in marks if t >= view.index[0]]
+    data = json.dumps({"candles": candles, "lines": lines, "marks": shown})
+    return """<div id="c" style="height:400px"></div>
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<script>
+const d = __DATA__;
+const chart = LightweightCharts.createChart(document.getElementById("c"), {autoSize: true,
+  layout: {background: {color: "#0f172a"}, textColor: "#e2e8f0"},
+  grid: {vertLines: {color: "#1e293b"}, horzLines: {color: "#1e293b"}}});
+const levels = d.lines.map(l => l.price);
+const series = chart.addCandlestickSeries({autoscaleInfoProvider: original => {
+  const info = original();
+  if (info) {
+    info.priceRange.minValue = Math.min(info.priceRange.minValue, ...levels);
+    info.priceRange.maxValue = Math.max(info.priceRange.maxValue, ...levels);
+  }
+  return info;
+}});
+series.setData(d.candles);
+series.setMarkers(d.marks);
+d.lines.forEach(l => series.createPriceLine(
+  {price: l.price, color: l.color, lineWidth: l.style ? 1 : 2, lineStyle: l.style, title: l.title}));
+chart.timeScale().fitContent();
+</script>""".replace("__DATA__", data)
 
 
-def show_zones(symbols, capital, risk, cost):
-    st.caption("منطقة طلب أسبوعية متداخلة مع يومية، ثم شمعة انعكاس (مطرقة أو ابتلاع) تلمسها. "
-               "الدخول بافتتاح اليوم التالي، الوقف تحت المنطقة الأسبوعية، والهدف ضعف ارتفاعها فوق سقفها.")
-    with st.spinner("جاري حساب المناطق على 10 سنوات (قد يأخذ دقيقتين)..."):
-        trades, signals, watch = zone_results(symbols, cost)
-        bars = load_bars(symbols)
-    if not bars:
-        st.error("تعذر تحميل البيانات، حاول بعد قليل.")
+def card(kind, item, df, price, is_live, capital, risk):
+    """kind: signal / open / watch"""
+    with st.container(border=True):
+        badge = {"signal": "🆕 إشارة شراء", "open": "🟡 صفقة مستمرة", "watch": "👀 مراقبة"}[kind]
+        st.markdown(f"### {item['symbol']}  |  {badge}")
+        st.caption(f"{item['method']} | درجة {item['grade']} | {item['features']} | لمسات سابقة: {item['touches']}")
+        st.markdown(f"{'السعر الآن' if is_live else 'آخر إغلاق'}: **{price:.2f}**")
+        entry = item["entry"] if kind == "open" else price if kind == "signal" else item["top"]
+        if kind == "open":
+            pct = (price / entry - 1) * 100
+            st.markdown(f"الدخول **{entry:.2f}** بتاريخ {item['entry_date']:%Y-%m-%d} | التغير **{pct:+.1f}%** "
+                        f"| أهداف تحققت **{item['hit']}/3**")
+            if item["entry_date"] < pd.Timestamp(RECORD_START):
+                st.caption("دخلت قبل بدء السجل (محسوبة من الماضي).")
+        if kind == "watch":
+            st.markdown(f"المنطقة **{item['low']:.2f} - {item['high']:.2f}** | ننتظر شمعة انعكاس تلمس "
+                        f"**{item['top']:.2f}**")
+        t1, t2, t3 = item["targets"]
+        st.markdown(f"الوقف **{item['stop']:.2f}** | هدف 1 **{t1:.2f}** | هدف 2 **{t2:.2f}** | هدف 3 **{t3:.2f}**")
+        if price <= item["stop"]:
+            st.error("السعر تحت الوقف.")
+        soon, note = earnings_note(item["symbol"])
+        if soon:
+            st.warning(note)
+        else:
+            st.caption(note)
+        if entry > item["stop"]:
+            shares = int(min(capital * risk / 100 / (entry - item["stop"]), capital * sw.MAX_POSITION / entry))
+            st.markdown(f"الكمية: **{shares}** سهم (≈ {shares * entry:,.0f}$)، تخاطر بنحو "
+                        f"{shares * (entry - item['stop']):,.0f}$")
+        key = f"{kind}-{item['method']}-{item['symbol']}"
+        st.link_button("📈 فتح في TradingView",
+                       f"https://www.tradingview.com/chart/?symbol={app.TV_CODES.get(item['symbol'], item['symbol'])}&interval=D",
+                       use_container_width=True)
+        if st.toggle("اعرض الشارت مع الوقف والأهداف", key=key):
+            marks = [(item["entry_date"], "دخول")] if kind == "open" else []
+            title = {"signal": "السعر", "open": "الدخول", "watch": "اللمس"}[kind]
+            components.html(chart(df, {**item, "entry_line": entry, "entry_title": title}, marks), height=420)
+
+
+def show_cards(bars, trades, signals, watch, capital, risk):
+    opened = sorted((t for m in METHODS for t in trades[m, THIRDS] if t["open"]),
+                    key=lambda t: t["entry_date"], reverse=True)
+    watch = sorted(watch, key=lambda w: (w["method"] != SMC, bars[w["symbol"]]["Close"].iat[-1] / w["top"]))
+    prices = live_prices(tuple(sorted({x["symbol"] for x in [*signals, *opened, *watch]})))
+    method = st.radio("الطريقة:", ["الكل", SMC, WEEKLY], horizontal=True)
+    for title, kind, items, limit in [("🆕 إشارات جديدة (الدخول بافتتاح الجلسة القادمة)", "signal", signals, 30),
+                                      ("🟡 الصفقات المستمرة", "open", opened, 25),
+                                      ("👀 المراقبة", "watch", watch, 20)]:
+        items = [x for x in items if method == "الكل" or x["method"] == method]
+        st.subheader(f"{title} ({len(items)})")
+        if not items:
+            st.write("لا توجد الآن.")
+        for item in items[:limit]:
+            symbol = item["symbol"]
+            price = prices.get(symbol, float(bars[symbol]["Close"].iat[-1]))
+            card(kind, item, bars[symbol], price, symbol in prices, capital, risk)
+        if len(items) > limit:
+            st.caption(f"تظهر أول {limit} بطاقة فقط.")
+
+
+def status(t):
+    if t["open"]:
+        return "🟡 مستمرة"
+    return "✅ خرجت بربح" if t["r"] > 0 else "❌ خسارة"
+
+
+def show_log(trades, risk):
+    every = [t for m in METHODS for t in trades[m, THIRDS]]
+    if not every:
+        st.write("لا توجد صفقات.")
         return
+    st.caption(f"السجل الورقي يبدأ من {RECORD_START}. يعاد حسابه من الأسعار، فلا يضيع إذا لم تفتح الشاشة. "
+               "التواريخ بتقويم جلسات السوق الأمريكي.")
+    for method in METHODS:
+        mine = [t for t in every if t["method"] == method and t["entry_date"] >= pd.Timestamp(RECORD_START)]
+        closed = [t for t in mine if not t["open"]]
+        wins = sum(t["r"] > 0 for t in closed)
+        done, running = sum(t["r"] for t in closed), sum(t["r"] for t in mine if t["open"])
+        st.markdown(f"**{method}**")
+        a, b, c = st.columns(3)
+        a.metric("مستمرة / مغلقة", f"{len(mine) - len(closed)} / {len(closed)}")
+        b.metric("نسبة النجاح", f"{wins / len(closed) * 100:.0f}%" if closed else "-")
+        c.metric("الصافي المغلق", f"{done:+.1f}R", f"المستمرة {running:+.1f}R", delta_color="off")
+    st.caption(f"كل 1R يساوي نحو {risk:g}% من المحفظة.")
 
-    st.subheader("🆕 إشارات آخر إغلاق يومي")
-    if not signals:
-        st.write("لا توجد اليوم.")
-    for s in signals:
-        risk_share = s["price"] - s["stop"]
-        shares = int(min(capital * risk / 100 / risk_share, capital * sw.MAX_POSITION / s["price"]))
-        with st.container(border=True):
-            st.markdown(f"### {s['symbol']} — درجة {s['grade']}"
-                        + (" ⭐ قوية" if s["grade"] in "AB" and s["touches"] <= 1 else ""))
-            st.caption(f"{s['features']} | لمسات سابقة: {s['touches']}")
-            st.markdown(f"السعر **{s['price']:.2f}** | الوقف **{s['stop']:.2f}** | الهدف **{s['target']:.2f}** "
-                        f"| العائد للمخاطرة **{(s['target'] - s['price']) / risk_share:.1f}** | الكمية **{shares}**")
-
-    st.subheader("👀 قائمة المراقبة (ننتظر شمعة انعكاس)")
-    if watch:
-        watch = sorted(watch, key=lambda w: (w["grade"], w["price"] / w["top"]))
-        st.dataframe(pd.DataFrame([{
-            "الرمز": w["symbol"], "الدرجة": w["grade"], "لمسات": w["touches"], "السعر": f"{w['price']:.2f}",
-            "المنطقة المشتركة": f"{w['bottom']:.2f} - {w['top']:.2f}",
-            "الأسبوعية": f"{w['w_low']:.2f} - {w['w_high']:.2f}",
-            "الهدف": f"{targets(w['w_low'], w['w_high'], 2):.2f}", "الخصائص": w["features"]} for w in watch]),
-            use_container_width=True, hide_index=True)
+    period = st.selectbox("اعرض صفقات آخر (يوم):", [30, 60, 90, 365], index=1)
+    choice = st.radio("الحالة:", ["الكل", "🟡 مستمرة", "✅ خرجت بربح", "❌ خسارة"], horizontal=True, key="log-status")
+    since = riyadh_now().tz_localize(None).normalize() - pd.Timedelta(days=period)
+    rows = [{"الرمز": t["symbol"], "الطريقة": t["method"], "الحالة": status(t), "أهداف": f"{t['hit']}/3",
+             "النتيجة R": f"{t['r']:+.2f}", "الربح %": f"{t['pct']:+.1f}%",
+             "تاريخ الإشارة": f"{t['signal']:%Y-%m-%d}", "تاريخ الدخول": f"{t['entry_date']:%Y-%m-%d}",
+             "الدخول": f"{t['entry']:.2f}", "الوقف": f"{t['stop']:.2f}",
+             "هدف 1": f"{t['targets'][0]:.2f}", "هدف 2": f"{t['targets'][1]:.2f}", "هدف 3": f"{t['targets'][2]:.2f}",
+             "تاريخ الخروج": "-" if t["open"] else f"{t['exit_date']:%Y-%m-%d}",
+             "السجل": "جديدة" if t["entry_date"] >= pd.Timestamp(RECORD_START) else "محسوبة من الماضي"}
+            for t in sorted(every, key=lambda t: t["entry_date"], reverse=True)
+            if (t["open"] or t["entry_date"] >= since) and (choice == "الكل" or status(t) == choice)]
+    if rows:
+        table = pd.DataFrame(rows)
+        st.dataframe(table, use_container_width=True, hide_index=True)
+        st.download_button("⬇️ تنزيل السجل", table.to_csv(index=False).encode("utf-8-sig"),
+                           "zones_log.csv", "text/csv", use_container_width=True)
     else:
-        st.write("لا يوجد سهم قريب من منطقة متداخلة الآن.")
+        st.write("لا توجد صفقات بهذه الحالة.")
 
-    st.subheader("📈 شارت المناطق")
-    names = sorted(s for s in bars if s != "SPY" and len(bars[s]) >= 300)
-    if names:
-        first = watch[0]["symbol"] if watch else names[0]
-        symbol = st.selectbox("السهم:", names, index=names.index(first))
-        zone_chart(bars[symbol], symbol, cost)
-        st.caption("الأخضر أسبوعية، الأزرق يومية، والخطان هدف مرة وضعف للمنطقة الأقرب.")
 
-    st.subheader("🧪 الاختبار التاريخي")
-    tables = {name: pd.DataFrame(t) for name, t in trades.items() if t}
-    if not tables:
+def show_test(bars, trades, risk, cost):
+    every = [t for v in trades.values() for t in v]
+    if not every:
         st.write("لا توجد صفقات تاريخية.")
         return
-    start = min(t.entry_date.min() for t in tables.values())
+    start = min(t["entry_date"] for t in every)
     days = pd.DatetimeIndex(sorted(set().union(*[set(d.index) for d in bars.values()])))
     days = days[days >= start]
     prices = pd.DataFrame({s: d["Close"] for s, d in bars.items()}).reindex(days).ffill()
     middle = days[len(days) // 2]
-    rows, money, drawdown = [], [], {}
-    for name, t in tables.items():
-        closed = t[t.why != "مفتوحة"]
-        rows.append({**group_row(name, t, middle),
-                     "وصلت الهدف": f"{closed.why.str.startswith('الهدف').mean() * 100:.0f}%" if len(closed) else "-",
-                     "أيام الاحتفاظ": f"{(t.exit_date - t.entry_date).dt.days.mean():.0f}"})
-        curve, taken = sw.portfolio(t.to_dict("records"), prices, days, risk, cost)
+    rows, checks = [], {}
+    for (method, exit_mode), found in trades.items():
+        if not found:
+            continue
+        t = pd.DataFrame(found)
+        curve, taken = portfolio(found, prices, risk, cost)
         yearly, dd = sw.curve_stats(curve)
-        drawdown[name] = dd
-        money.append({"الطريقة": name, "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
-                      "صفقات المحفظة": str(taken)})
-    spy_hold, list_hold = benchmarks(prices, days)
-    for name, curve in [("كل أسهم القائمة احتفاظ", list_hold), ("SPY احتفاظ", spy_hold)]:
-        yearly, dd = sw.curve_stats(curve)
-        money.append({"الطريقة": name, "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
-                      "صفقات المحفظة": "-"})
+        first, second = t.r[t.signal < middle].mean(), t.r[t.signal >= middle].mean()
+        best_out = t.r.sort_values().iloc[:-5].mean() if len(t) > 5 else np.nan
+        rows.append({"الطريقة": method, "الخروج": exit_mode, "الصفقات": len(t),
+                     "نسبة النجاح": f"{(t.r > 0).mean() * 100:.0f}%", "متوسط R": f"{t.r.mean():+.2f}",
+                     "بدون أفضل 5": f"{best_out:+.2f}", "النصف الأول": f"{first:+.2f}",
+                     "النصف الثاني": f"{second:+.2f}", "العائد سنوياً": f"{yearly:+.1f}%",
+                     "أقصى تراجع": f"{dd:.1f}%", "صفقات المحفظة": taken})
+        if exit_mode == THIRDS:
+            checks[method] = [("50 صفقة على الأقل", len(t) >= 50), ("متوسط R بعد التكلفة +0.15", t.r.mean() >= 0.15),
+                              ("النصفان موجبان", first > 0 and second > 0), ("تراجع المحفظة 10% أو أقل", dd <= 10)]
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    if ALL_ZONE in tables:
-        st.markdown("**حسب درجة المنطقة (كل المناطق)**")
-        all_t = tables[ALL_ZONE]
-        st.dataframe(pd.DataFrame([group_row(f"درجة {g}", all_t[all_t.grade == g], middle)
-                                   for g in GRADES if (all_t.grade == g).any()]),
-                     use_container_width=True, hide_index=True)
-    st.markdown("**المحفظة (5 صفقات كحد أقصى) مقابل الاحتفاظ**")
-    st.dataframe(pd.DataFrame(money), use_container_width=True, hide_index=True)
-
-    t = tables.get(MAIN_ZONE)
-    if t is None:
-        st.write("لا توجد صفقات للمناطق القوية.")
-        return
-    checks = [("50 صفقة على الأقل", len(t) >= 50), ("متوسط R بعد التكلفة +0.15", t.r.mean() >= 0.15),
-              ("النصفان موجبان", t.r[t.signal < middle].mean() > 0 and t.r[t.signal >= middle].mean() > 0),
-              ("تراجع المحفظة 10% أو أقل", drawdown[MAIN_ZONE] <= 10)]
-    st.markdown(f"### {'✅ اجتازت' if all(ok for _, ok in checks) else '❌ لم تجتز'} الشروط (القوية SMC)")
-    for name, ok in checks:
-        st.write(f"{'✅' if ok else '❌'} {name}")
+    for method, items in checks.items():
+        st.markdown(f"### {'✅' if all(ok for _, ok in items) else '❌'} {method}")
+        for name, ok in items:
+            st.write(f"{'✅' if ok else '❌'} {name}")
     st.caption("قائمة الأسهم اختيرت من شركات نجحت، لذلك النتائج التاريخية أعلى من الواقع.")
-    st.download_button("⬇️ تنزيل الصفقات", t.to_csv(index=False).encode("utf-8-sig"),
-                       "zone_trades.csv", "text/csv", use_container_width=True)
-
-
-def group_row(name, t, middle):
-    return {"الطريقة": name, "الصفقات": len(t), "نسبة النجاح": f"{(t.r > 0).mean() * 100:.0f}%",
-            "متوسط R": f"{t.r.mean():+.2f}",
-            "بدون أفضل 5": f"{t.r.sort_values().iloc[:-5].mean():+.2f}" if len(t) > 5 else "-",
-            "R النصف الأول": f"{t.r[t.signal < middle].mean():+.2f}",
-            "R النصف الثاني": f"{t.r[t.signal >= middle].mean():+.2f}"}
-
-
-def show_momentum(symbols, capital, cost):
-    st.caption("أول يوم تداول بالشهر: نشتري أقوى 5 أسهم صعوداً في 6 أشهر بالتساوي. "
-               "إذا كان SPY تحت متوسط 200 يوم نبقى كاش. لا يوجد وقف خسارة يومي.")
-    with st.spinner("جاري تحميل 10 سنوات..."):
-        opens, closes = load(symbols)
-    result = run(opens, closes, cost) if "SPY" in closes else None
-    if result is None:
-        st.error("تعذر تحميل بيانات كافية، حاول بعد قليل.")
-        return
-    curve, trades, held, months, cash_months = result
-    spy, listed = benchmarks(closes, curve.index)
-    curves = {"الزخم الشهري": curve / curve.iloc[0], "كل أسهم القائمة": listed, "SPY": spy}
-
-    st.write(f"الفترة: {curve.index[0]:%Y-%m-%d} إلى {curve.index[-1]:%Y-%m-%d} "
-             f"({months} شهراً، منها {cash_months} كاش)")
-    rows = []
-    for name, c in curves.items():
-        yearly, dd, worst = stats(c)
-        rows.append({"الطريقة": name, "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
-                     "أسوأ شهر": f"{worst:+.1f}%", "قيمة رأس المال آخر الفترة": f"{capital * c.iloc[-1]:,.0f}$"})
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-
-    middle = len(curve) // 2
-    halves = [(stats(curves["الزخم الشهري"].iloc[part])[0], stats(listed.iloc[part])[0])
-              for part in (slice(None, middle), slice(middle, None))]
-    mine, all_list = stats(curve), stats(listed)
-    checks = [("العائد أعلى من الاحتفاظ بكل أسهم القائمة", mine[0] > all_list[0]),
-              (f"النصف الأول: {halves[0][0]:+.1f}% مقابل {halves[0][1]:+.1f}%", halves[0][0] > halves[0][1]),
-              (f"النصف الثاني: {halves[1][0]:+.1f}% مقابل {halves[1][1]:+.1f}%", halves[1][0] > halves[1][1]),
-              ("أقصى تراجع لا يزيد عن تراجع SPY", mine[1] <= stats(spy)[1])]
-    st.subheader(f"{'✅ اجتازت' if all(ok for _, ok in checks) else '❌ لم تجتز'} الشروط")
-    for name, ok in checks:
-        st.write(f"{'✅' if ok else '❌'} {name}")
-    st.caption("قائمة الأسهم اختيرت اليوم من شركات نجحت، لذلك النتائج التاريخية أعلى من الواقع بكثير أحياناً.")
-
-    st.subheader("العائد سنة بسنة")
-    yearly_rows = {}
-    for name, c in curves.items():
-        ends = c.groupby(c.index.year).last()
-        yearly_rows[name] = (ends / ends.shift().fillna(1) - 1) * 100
-    table = pd.DataFrame(yearly_rows).apply(lambda col: col.map(lambda v: f"{v:+.1f}%"))
-    table.insert(0, "السنة", table.index.astype(str))
-    st.dataframe(table, use_container_width=True, hide_index=True)
-    st.caption("أول سنة وآخر سنة قد تكونان ناقصتين.")
-    st.line_chart(pd.DataFrame(curves) * capital)
-
-    st.subheader("📋 ما تمسكه الطريقة الآن")
-    if held:
-        st.dataframe(pd.DataFrame([{"الرمز": h["symbol"], "تاريخ الدخول": f"{h['entry_date']:%Y-%m-%d}",
-                                    "الدخول": f"{h['entry']:.2f}", "الآن": f"{h['now']:.2f}",
-                                    "الربح %": f"{(h['now'] / h['entry'] - 1) * 100:+.1f}%"} for h in held]),
-                     use_container_width=True, hide_index=True)
-    else:
-        st.write("كاش (السوق تحت متوسط 200 يوم في آخر تبديل).")
-
-    if trades:
-        t = pd.DataFrame(trades)
-        st.write(f"الصفقات المغلقة: {len(t)} | الرابحة {(t.pct > 0).mean() * 100:.0f}% | "
-                 f"متوسط الصفقة {t.pct.mean():+.1f}% | أسوأ صفقة {t.pct.min():+.1f}%")
-        st.download_button("⬇️ تنزيل الصفقات", t.to_csv(index=False).encode("utf-8-sig"),
-                           "momentum_trades.csv", "text/csv", use_container_width=True)
 
 
 def main():
     st.set_page_config(page_title="العرض والطلب", page_icon="🧱", layout="wide")
     st.markdown("<style>.block-container{direction:rtl;text-align:right}</style>", unsafe_allow_html=True)
-    st.title("🧱 العرض والطلب والزخم")
+    st.title("🧱 العرض والطلب")
     with st.sidebar:
         capital = st.number_input("رأس المال ($)", 500.0, 10_000_000.0, 10_000.0, 500.0)
-        risk = st.number_input("المخاطرة لكل صفقة (%)", 0.1, 2.0, 0.5, 0.05)
+        risk = st.number_input("المخاطرة لكل صفقة (% من المحفظة)", 0.1, 2.0, 1.0, 0.1)
         cost = st.number_input("العمولة + الانزلاق لكل طرف (%)", 0.0, 1.0, 0.05, 0.01)
         text = st.text_area("الرموز", ",".join(symbol_list()), height=200)
-        if st.button("🔄 تحديث البيانات"):
-            load_bars.clear()
-            zone_results.clear()
+    if st.button("🔄 تحديث البيانات", use_container_width=True):
+        load_bars.clear()
+        results.clear()
+        live_prices.clear()
+        st.rerun()
     symbols = tuple(dict.fromkeys([s.strip().upper() for s in text.split(",") if s.strip()] + ["SPY"]))
-    tab_zones, tab_momentum = st.tabs(["🧱 العرض والطلب", "📅 الزخم الشهري"])
-    with tab_zones:
-        show_zones(symbols, capital, risk, cost)
-    with tab_momentum:
-        show_momentum(symbols, capital, cost)
+    with st.spinner("جاري التحميل والحساب (قد يأخذ دقيقتين)..."):
+        bars, loaded = load_bars(symbols)
+        trades, signals, watch = results(symbols, cost)
+    if not bars:
+        st.error("تعذر تحميل البيانات، اضغط تحديث بعد قليل.")
+        return
+    last = max(d.index[-1] for d in bars.values())
+    st.caption(f"🕒 آخر تحديث: {loaded} بتوقيت الرياض | آخر جلسة مغلقة: {last:%Y-%m-%d}")
+
+    tab_cards, tab_log, tab_test = st.tabs(["📌 البطاقات", "📒 السجل", "🧪 الاختبار"])
+    with tab_cards:
+        show_cards(bars, trades, signals, watch, capital, risk)
+    with tab_log:
+        show_log(trades, risk)
+    with tab_test:
+        show_test(bars, trades, risk, cost)
 
 
 if __name__ == "__main__":
