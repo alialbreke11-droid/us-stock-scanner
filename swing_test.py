@@ -304,8 +304,9 @@ def trade_table(trades):
         opened = t["why"] == "مفتوحة"
         price = t["now"] if opened else t["exit"]
         r = (price - t["entry"]) / (t["entry"] - t["stop"]) if opened else t["r"]
+        pct = (price / t["entry"] - 1) * 100 if opened else t["pct"]
         rows.append({
-            "الرمز": t["symbol"], "الحالة": status(t), "النتيجة R": f"{r:+.2f}",
+            "الرمز": t["symbol"], "الحالة": status(t), "النتيجة R": f"{r:+.2f}", "الربح %": f"{pct:+.1f}%",
             "تاريخ الدخول": f"{t['entry_date']:%m-%d}", "الدخول": f"{t['entry']:.2f}",
             "الآن / الخروج": f"{price:.2f}", "الوقف": f"{t['stop']:.2f}",
             "خط الخروج": f"{t['line']:.2f}" if opened and not np.isnan(t["line"]) else "-",
@@ -325,6 +326,13 @@ def show_stats(title, trades):
     b.metric("مغلقة (ربح / خسارة)", f"{wins} / {len(closed) - wins}")
     c.metric("نسبة النجاح", f"{wins / len(closed) * 100:.0f}%" if closed else "-")
     d.metric("متوسط R للمغلقة", f"{np.mean([t['r'] for t in closed]):+.2f}" if closed else "-")
+    # الصافي: المغلقة بعد التكلفة، والمستمرة ربح لم يتحقق بعد
+    done = sum(t["r"] for t in closed)
+    running = sum((t["now"] - t["entry"]) / (t["entry"] - t["stop"]) for t in trades if t["why"] == "مفتوحة")
+    e, f, g = st.columns(3)
+    e.metric("صافي المغلقة (R)", f"{done:+.1f}")
+    f.metric("المستمرة الآن (R)", f"{running:+.1f}")
+    g.metric("المجموع (R)", f"{done + running:+.1f}")
 
 
 def card(symbol, price, stop, df, capital, risk):
