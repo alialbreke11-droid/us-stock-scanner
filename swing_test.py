@@ -292,20 +292,39 @@ def follow(prep, cost_pct):
     return last, trades, waiting
 
 
-def trade_table(trades, opened):
+def status(t):
+    if t["why"] == "مفتوحة":
+        return "🟡 مستمرة"
+    return "✅ خرجت بربح" if t["r"] > 0 else "❌ خسارة"
+
+
+def trade_table(trades):
     rows = []
-    for t in sorted(trades, key=lambda t: t["entry_date"], reverse=True):
-        row = {"الرمز": t["symbol"], "تاريخ الدخول": f"{t['entry_date']:%m-%d}",
-               "الدخول": f"{t['entry']:.2f}"}
-        if opened:
-            row.update({"الآن": f"{t['now']:.2f}", "الوقف": f"{t['stop']:.2f}",
-                        "خط الخروج اليومي": "-" if np.isnan(t["line"]) else f"{t['line']:.2f}",
-                        "النتيجة R": f"{(t['now'] - t['entry']) / (t['entry'] - t['stop']):+.2f}"})
-        else:
-            row.update({"تاريخ الخروج": f"{t['exit_date']:%m-%d}", "الخروج": f"{t['exit']:.2f}",
-                        "السبب": t["why"], "النتيجة R": f"{t['r']:+.2f}"})
-        rows.append(row)
+    for t in sorted(trades, key=lambda t: (t["entry_date"], t["symbol"]), reverse=True):
+        opened = t["why"] == "مفتوحة"
+        price = t["now"] if opened else t["exit"]
+        r = (price - t["entry"]) / (t["entry"] - t["stop"]) if opened else t["r"]
+        rows.append({
+            "الرمز": t["symbol"], "الحالة": status(t), "النتيجة R": f"{r:+.2f}",
+            "تاريخ الدخول": f"{t['entry_date']:%m-%d}", "الدخول": f"{t['entry']:.2f}",
+            "الآن / الخروج": f"{price:.2f}", "الوقف": f"{t['stop']:.2f}",
+            "خط الخروج": f"{t['line']:.2f}" if opened and not np.isnan(t["line"]) else "-",
+            "تاريخ الخروج": "-" if opened else f"{t['exit_date']:%m-%d}",
+            "سبب الخروج": "-" if opened else t["why"],
+            "السجل": "جديدة" if t["entry_date"] >= pd.Timestamp(RECORD_START) else "محسوبة من الماضي",
+        })
     return pd.DataFrame(rows)
+
+
+def show_stats(title, trades):
+    closed = [t for t in trades if t["why"] != "مفتوحة"]
+    wins = sum(t["r"] > 0 for t in closed)
+    st.markdown(f"**{title}**")
+    a, b, c, d = st.columns(4)
+    a.metric("مستمرة", len(trades) - len(closed))
+    b.metric("مغلقة (ربح / خسارة)", f"{wins} / {len(closed) - wins}")
+    c.metric("نسبة النجاح", f"{wins / len(closed) * 100:.0f}%" if closed else "-")
+    d.metric("متوسط R للمغلقة", f"{np.mean([t['r'] for t in closed]):+.2f}" if closed else "-")
 
 
 def card(symbol, price, stop, df, capital, risk):
@@ -324,16 +343,7 @@ def card(symbol, price, stop, df, capital, risk):
 
 def show_follow(data, prep, capital, risk, cost):
     last, trades, waiting = follow(prep, cost)
-    start = pd.Timestamp(RECORD_START)
-    record = [t for t in trades if t["entry_date"] >= start]
-    opened = [t for t in record if t["why"] == "مفتوحة"]
-    closed = [t for t in record if t["why"] != "مفتوحة"]
-
     st.caption(f"متابعة ورقية لقاعدة «{FOLLOW}» (لم تجتز الشروط، لا تدخلها بمال). آخر بيانات: {last:%Y-%m-%d}")
-    a, b, c = st.columns(3)
-    a.metric("مغلقة (الهدف 50)", len(closed))
-    b.metric("مفتوحة", len(opened))
-    c.metric("متوسط R للمغلقة", f"{np.mean([t['r'] for t in closed]):+.2f}" if closed else "-")
 
     st.subheader("🆕 إشارات جديدة تنتظر الدخول")
     if not waiting:
@@ -341,25 +351,28 @@ def show_follow(data, prep, capital, risk, cost):
     for s, price, stop in waiting:
         card(s, price, stop, data[s][0], capital, risk)
 
-    st.subheader(f"📂 صفقات السجل المفتوحة (منذ {RECORD_START})")
-    if opened:
-        st.dataframe(trade_table(opened, True), use_container_width=True, hide_index=True)
-    else:
-        st.write("لا توجد بعد.")
+    st.subheader("📒 سجل الصفقات")
+    days = st.selectbox("اعرض صفقات آخر (يوم):", [30, 60, 90], index=1)
+    shown = [t for t in trades if t["entry_date"] >= last - pd.Timedelta(days=days)]
+    new = [t for t in trades if t["entry_date"] >= pd.Timestamp(RECORD_START)]
+    show_stats(f"السجل الجديد (دخلت من {RECORD_START}) — هذا الذي نحكم به", new)
+    show_stats(f"آخر {days} يوماً (فيها صفقات محسوبة من الماضي) — للاطلاع", shown)
+    st.caption("النسبة من الصفقات المغلقة فقط. في أول الأيام تظهر الخسائر أسرع من الأرباح، لأن الرابحة تبقى مستمرة أطول.")
 
-    st.subheader("✅ صفقات السجل المغلقة")
-    if closed:
-        table = trade_table(closed, False)
+    choice = st.radio("الحالة:", ["الكل", "🟡 مستمرة", "✅ خرجت بربح", "❌ خسارة"], horizontal=True)
+    rows = [t for t in shown if choice == "الكل" or status(t) == choice]
+    if rows:
+        table = trade_table(rows)
         st.dataframe(table, use_container_width=True, hide_index=True)
-        st.download_button("⬇️ تنزيل السجل", table.to_csv(index=False).encode("utf-8-sig"),
+        st.download_button("⬇️ تنزيل الجدول", table.to_csv(index=False).encode("utf-8-sig"),
                            "paper_lines.csv", "text/csv", use_container_width=True)
     else:
-        st.write("لا توجد بعد.")
+        st.write("لا توجد صفقات.")
 
-    older = [t for t in trades if t["why"] == "مفتوحة" and t["entry_date"] < start]
-    with st.expander(f"صفقات مفتوحة قبل بدء السجل ({len(older)}) - للاطلاع فقط، لا تلحقها"):
-        if older:
-            st.dataframe(trade_table(older, True), use_container_width=True, hide_index=True)
+    older = [t for t in trades if t["why"] == "مفتوحة" and t["entry_date"] < last - pd.Timedelta(days=days)]
+    if older:
+        with st.expander(f"صفقات أقدم ما زالت مستمرة ({len(older)})"):
+            st.dataframe(trade_table(older), use_container_width=True, hide_index=True)
 
 
 def main():
