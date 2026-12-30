@@ -391,9 +391,13 @@ def results(symbols: tuple, cost_pct: float):
     return trades, signals, watch
 
 
-def chart(df, item, marks=()):
+def chart(df, item, marks=(), weekly=False):
     """نفس شارت البطاقات السابقة، مع الأهداف الثلاثة وحدود المنطقة."""
-    view = df.tail(180)
+    if weekly:  # ثلاث سنوات، والعلامة على أسبوع الحدث
+        view = weekly_bars(df).tail(156)
+        marks = [(view.index[min(view.index.searchsorted(t), len(view) - 1)], text) for t, text in marks]
+    else:
+        view = df.tail(180)
     stamp = lambda t: int(t.timestamp())
     candles = [{"time": stamp(t), "open": float(o), "high": float(h), "low": float(lo), "close": float(c)}
                for t, o, h, lo, c in zip(view.index, view["Open"], view["High"], view["Low"], view["Close"])]
@@ -466,7 +470,9 @@ def card(kind, item, df, price, is_live, capital, risk):
         if st.toggle("اعرض الشارت مع الوقف والأهداف", key=key):
             marks = [(item["entry_date"], "دخول")] if kind == "open" else []
             title = {"signal": "السعر", "open": "الدخول", "watch": "اللمس"}[kind]
-            components.html(chart(df, {**item, "entry_line": entry, "entry_title": title}, marks), height=420)
+            frame = st.radio("الفريم:", ["يومي", "أسبوعي"], horizontal=True, key=f"frame-{key}")
+            components.html(chart(df, {**item, "entry_line": entry, "entry_title": title}, marks,
+                                  weekly=frame == "أسبوعي"), height=420)
 
 
 def show_cards(bars, trades, signals, watch, capital, risk):
