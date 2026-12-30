@@ -122,10 +122,15 @@ ZONE_WEEKS = 156   # عمر المنطقة الأسبوعية
 ZONE_DAYS = 60     # عمر المنطقة اليومية
 NEAR = 0.03        # قائمة المراقبة: ضمن 3% فوق المنطقة
 # (الاسم، هل تشترط تداخل منطقة يومية، الهدف كم ضعف ارتفاع المنطقة فوق سقفها)
-VARIANTS = [("أسبوعية + يومية | هدف ضعف المنطقة", True, 2),
-            ("أسبوعية + يومية | هدف مرة واحدة", True, 1),
-            ("أسبوعية بدون يومية | هدف ضعف المنطقة", False, 2)]
+# (الاسم، تداخل يومي، مضاعف الهدف، قوية SMC فقط: درجة A أو B ولمست مرة واحدة كحد أقصى)
+VARIANTS = [("أسبوعية + يومية | قوية SMC", True, 2, True),
+            ("أسبوعية + يومية | كل المناطق", True, 2, False),
+            ("أسبوعية + يومية | هدف مرة واحدة", True, 1, False),
+            ("أسبوعية بدون يومية | كل المناطق", False, 2, False)]
 MAIN_ZONE = VARIANTS[0][0]
+ALL_ZONE = VARIANTS[1][0]
+GRADES = "ABCD"
+FEATURES = ["سحب سيولة", "CHOCH", "كسر هيكل", "اندفاع قوي", "FVG", "خصم", "مع الترند", "قاعدة نظيفة"]
 
 
 def weekly_bars(d):
@@ -133,21 +138,66 @@ def weekly_bars(d):
                                     "Close": "last", "Volume": "sum"}).dropna()
 
 
+def pivots(x, high, side=3):
+    """قمم أو قيعان: أعلى/أدنى من 3 شموع قبلها وبعدها (تتأكد بعد 3 شموع)."""
+    best = np.max if high else np.min
+    return [m for m in range(side, len(x) - side) if x[m] == best(x[m - side:m + side + 1])]
+
+
 def find_zones(bars):
-    """منطقة طلب = آخر شمعة حمراء قبل إغلاق يكسر أعلى 10 شموع. تعرف بعد إغلاق شمعة الكسر."""
+    """منطقة طلب = آخر شمعة حمراء قبل إغلاق يكسر أعلى 10 شموع.
+    الأعمدة: الشمعة، شمعة الكسر، شمعة الإلغاء، القاع، القمة، الدرجة، ثم خصائص SMC."""
     o, h, l, c = (bars[x].to_numpy(float) for x in ("Open", "High", "Low", "Close"))
+    before = np.r_[c[0], c[:-1]]
+    move = np.maximum(h - l, np.maximum(abs(h - before), abs(l - before)))
+    atr = pd.Series(move).rolling(20, min_periods=10).mean().to_numpy()
+    average = pd.Series(c).rolling(40, min_periods=20).mean().to_numpy()
+    tops, bottoms = pivots(h, True), pivots(l, False)
     zones, used = [], set()
     for k in range(10, len(bars)):
         if not c[k] > h[k - 10:k].max():
             continue
         j = next((j for j in range(k - 1, max(k - 9, -1), -1) if c[j] < o[j]), None)
-        if j is None or j in used or not h[j] > l[j]:
+        if j is None or j in used or not h[j] > l[j] or np.isnan(atr[j]):
             continue
         used.add(j)
         below = np.nonzero(c[k + 1:] < l[j])[0]
         dead = k + 1 + below[0] if len(below) else len(bars)  # تموت بإغلاق تحتها
-        zones.append((j, k, int(dead), l[j], h[j]))
-    return np.array(zones, float).reshape(-1, 5)
+        high_before = [m for m in tops if m < j and m + 3 <= k]
+        low_before = [m for m in bottoms if m < j - 3 and m + 3 <= j]
+        bos = bool(high_before) and c[k] > h[high_before[-1]]
+        choch = bos and len(high_before) > 1 and h[high_before[-1]] < h[high_before[-2]]
+        sweep = bool(low_before) and l[max(j - 3, 0):j + 1].min() < l[low_before[-1]]
+        impulse = bool(c[j + 1:k + 1].max() - h[j] >= atr[j])  # ابتعد عن القمة بحركة أسبوع معتاد
+        fvg = any(l[m] > h[m - 2] for m in range(j + 2, k + 1))
+        start = max(k - 52, 0)
+        discount = (l[j] + h[j]) / 2 < (l[start:k + 1].min() + h[start:k + 1].max()) / 2
+        trend = bool(c[k] > average[k])
+        clean = bool(h[j] - l[j] <= 1.2 * atr[j])
+        if sweep and choch and impulse and fvg:
+            grade = 0
+        elif bos and impulse and fvg:
+            grade = 1
+        elif impulse:
+            grade = 2
+        else:
+            grade = 3
+        zones.append((j, k, int(dead), l[j], h[j], grade, sweep, choch, bos, impulse, fvg, discount, trend, clean))
+    return np.array(zones, float).reshape(-1, 6 + len(FEATURES))
+
+
+def describe(z):
+    return "، ".join(name for name, on in zip(FEATURES, z[6:]) if on) or "لا شيء"
+
+
+def earlier_touches(p, z, i):
+    """عدد مرات رجوع السعر للمنطقة الأسبوعية قبل اللمسة الحالية."""
+    first = np.searchsorted(p["done"], int(z[1]), side="right")  # أول يوم بعد أسبوع الكسر
+    inside = p["d"]["Low"].to_numpy()[first:i + 1] <= z[4]
+    if not len(inside):
+        return 0
+    starts = int((inside & ~np.r_[False, inside[:-1]]).sum())
+    return starts - 1 if inside[-1] else starts
 
 
 def reversal_candles(d):
@@ -182,13 +232,14 @@ def targets(low, high, mult):
     return high * (high / low) ** mult  # ارتفاع المنطقة كنسبة، مثل الشارت اللوغاريتمي
 
 
-def setups(p, i, need_daily):
+def setups(p, i, need_daily, strong):
     """المناطق التي لمستها شمعة انعكاس اليوم i."""
     d = p["d"]
     low, close = d["Low"].iat[i], d["Close"].iat[i]
     daily = alive_daily(p, i)
     found = []
-    for _, _, _, wl, wh in alive_weekly(p, i):
+    for z in alive_weekly(p, i):
+        wl, wh = z[3], z[4]
         stop = wl * 0.995
         cross = daily[(daily[:, 3] <= wh) & (daily[:, 4] >= wl)]
         if need_daily:
@@ -200,11 +251,15 @@ def setups(p, i, need_daily):
                 continue
             touch = wh
         if low <= touch and low > stop and close > wl:
-            found.append({"low": wl, "high": wh, "stop": stop, "touch": touch})
+            used = earlier_touches(p, z, i)
+            if strong and (z[5] > 1 or used > 1):
+                continue
+            found.append({"low": wl, "high": wh, "stop": stop, "touch": touch, "grade": GRADES[int(z[5])],
+                          "touches": used, "features": describe(z)})
     return sorted(found, key=lambda z: -z["high"])
 
 
-def zone_walk(symbol, p, need_daily, mult, cost_pct):
+def zone_walk(symbol, p, need_daily, mult, strong, cost_pct):
     d = p["d"]
     o, h, l, c = (d[x].to_numpy(float) for x in ("Open", "High", "Low", "Close"))
     dates = d.index
@@ -226,12 +281,13 @@ def zone_walk(symbol, p, need_daily, mult, cost_pct):
             continue
         if not p["turn"][i]:
             continue
-        found = setups(p, i, need_daily)
+        found = setups(p, i, need_daily, strong)
         if not found:
             continue
         z = found[0]
         goal = targets(z["low"], z["high"], mult)
-        base = {"symbol": symbol, "stop": z["stop"], "target": goal, "low": z["low"], "high": z["high"]}
+        base = {"symbol": symbol, "stop": z["stop"], "target": goal, "low": z["low"], "high": z["high"],
+                "grade": z["grade"], "touches": z["touches"], "features": z["features"]}
         if i == len(d) - 1:
             if c[i] < goal:
                 signal = {**base, "price": c[i], "date": dates[i]}
@@ -247,7 +303,8 @@ def zone_walk(symbol, p, need_daily, mult, cost_pct):
 def close_trade(pos, exit_p, date, why, cost_pct):
     entry, stop = pos["entry"], pos["stop"]
     cost = (entry + exit_p) * cost_pct / 100
-    return {"symbol": pos["symbol"], "signal": pos["signal"], "entry_date": pos["entry_date"], "entry": entry,
+    return {"symbol": pos["symbol"], "grade": pos["grade"], "touches": pos["touches"],
+            "features": pos["features"], "signal": pos["signal"], "entry_date": pos["entry_date"], "entry": entry,
             "stop": stop, "target": pos["target"], "exit_date": date, "exit": exit_p, "why": why,
             "rank": pos["rank"], "r": (exit_p - entry - cost) / (entry - stop),
             "pct": (exit_p - entry - cost) / entry * 100}
@@ -256,28 +313,30 @@ def close_trade(pos, exit_p, date, why, cost_pct):
 @st.cache_data(ttl=3600, show_spinner=False)
 def zone_results(symbols: tuple, cost_pct: float):
     bars = load_bars(symbols)
-    trades = {name: [] for name, _, _ in VARIANTS}
+    trades = {v[0]: [] for v in VARIANTS}
     signals, watch = [], []
     for s, d in bars.items():
         if s == "SPY" or len(d) < 300:
             continue
         p = zone_prepare(d)
-        for name, need_daily, mult in VARIANTS:
-            t, signal = zone_walk(s, p, need_daily, mult, cost_pct)
+        for name, need_daily, mult, strong in VARIANTS:
+            t, signal = zone_walk(s, p, need_daily, mult, strong, cost_pct)
             trades[name] += t
-            if signal and name == MAIN_ZONE:
+            if signal and name == ALL_ZONE:
                 signals.append(signal)
         # قائمة المراقبة: الجزء المشترك قريب تحت السعر الحالي
         price, i = d["Close"].iat[-1], len(d) - 1
         daily = alive_daily(p, i)
-        for _, _, _, wl, wh in alive_weekly(p, i):
+        for z in alive_weekly(p, i):
+            wl, wh = z[3], z[4]
             cross = daily[(daily[:, 3] <= wh) & (daily[:, 4] >= wl)]
             if not len(cross):
                 continue
             top = np.minimum(cross[:, 4], wh).max()
             bottom = max(wl, cross[:, 3].min())
             if wl < price <= top * (1 + NEAR):
-                watch.append({"symbol": s, "price": price, "w_low": wl, "w_high": wh, "bottom": bottom, "top": top})
+                watch.append({"symbol": s, "grade": GRADES[int(z[5])], "touches": earlier_touches(p, z, i),
+                              "features": describe(z), "price": price, "w_low": wl, "w_high": wh, "bottom": bottom, "top": top})
     return trades, signals, watch
 
 
@@ -288,10 +347,13 @@ def zone_chart(d, symbol, cost_pct):
                                    close=part.Close, name=symbol))
     i, price = len(d) - 1, d["Close"].iat[-1]
     weekly = sorted((z for z in alive_weekly(p, i) if z[3] < price), key=lambda z: -z[4])[:2]
-    for n, (_, _, _, low, high) in enumerate(weekly):
+    for n, z in enumerate(weekly):
+        low, high = z[3], z[4]
+        fig.add_annotation(x=part.index[-1], y=np.log10(high), text=GRADES[int(z[5])], showarrow=False)
         fig.add_shape(type="rect", x0=part.index[0], x1=part.index[-1], y0=low, y1=high,
                       fillcolor="green", opacity=0.15, line_width=0)
-        for _, _, _, dl, dh in alive_daily(p, i):
+        for row in alive_daily(p, i):
+            dl, dh = row[3], row[4]
             if dl <= high and dh >= low:
                 fig.add_shape(type="rect", x0=part.index[0], x1=part.index[-1], y0=dl, y1=dh,
                               fillcolor="blue", opacity=0.2, line_width=0)
@@ -322,18 +384,20 @@ def show_zones(symbols, capital, risk, cost):
         risk_share = s["price"] - s["stop"]
         shares = int(min(capital * risk / 100 / risk_share, capital * sw.MAX_POSITION / s["price"]))
         with st.container(border=True):
-            st.markdown(f"### {s['symbol']}")
+            st.markdown(f"### {s['symbol']} — درجة {s['grade']}"
+                        + (" ⭐ قوية" if s["grade"] in "AB" and s["touches"] <= 1 else ""))
+            st.caption(f"{s['features']} | لمسات سابقة: {s['touches']}")
             st.markdown(f"السعر **{s['price']:.2f}** | الوقف **{s['stop']:.2f}** | الهدف **{s['target']:.2f}** "
                         f"| العائد للمخاطرة **{(s['target'] - s['price']) / risk_share:.1f}** | الكمية **{shares}**")
 
     st.subheader("👀 قائمة المراقبة (ننتظر شمعة انعكاس)")
     if watch:
-        watch = sorted(watch, key=lambda w: w["price"] / w["top"])
+        watch = sorted(watch, key=lambda w: (w["grade"], w["price"] / w["top"]))
         st.dataframe(pd.DataFrame([{
-            "الرمز": w["symbol"], "السعر": f"{w['price']:.2f}",
+            "الرمز": w["symbol"], "الدرجة": w["grade"], "لمسات": w["touches"], "السعر": f"{w['price']:.2f}",
             "المنطقة المشتركة": f"{w['bottom']:.2f} - {w['top']:.2f}",
             "الأسبوعية": f"{w['w_low']:.2f} - {w['w_high']:.2f}",
-            "الهدف": f"{targets(w['w_low'], w['w_high'], 2):.2f}"} for w in watch]),
+            "الهدف": f"{targets(w['w_low'], w['w_high'], 2):.2f}", "الخصائص": w["features"]} for w in watch]),
             use_container_width=True, hide_index=True)
     else:
         st.write("لا يوجد سهم قريب من منطقة متداخلة الآن.")
@@ -373,17 +437,23 @@ def show_zones(symbols, capital, risk, cost):
         money.append({"الطريقة": name, "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%",
                       "صفقات المحفظة": "-"})
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    if ALL_ZONE in tables:
+        st.markdown("**حسب درجة المنطقة (كل المناطق)**")
+        all_t = tables[ALL_ZONE]
+        st.dataframe(pd.DataFrame([group_row(f"درجة {g}", all_t[all_t.grade == g], middle)
+                                   for g in GRADES if (all_t.grade == g).any()]),
+                     use_container_width=True, hide_index=True)
     st.markdown("**المحفظة (5 صفقات كحد أقصى) مقابل الاحتفاظ**")
     st.dataframe(pd.DataFrame(money), use_container_width=True, hide_index=True)
 
     t = tables.get(MAIN_ZONE)
     if t is None:
-        st.write("لا توجد صفقات للطريقة الأساسية.")
+        st.write("لا توجد صفقات للمناطق القوية.")
         return
     checks = [("50 صفقة على الأقل", len(t) >= 50), ("متوسط R بعد التكلفة +0.15", t.r.mean() >= 0.15),
               ("النصفان موجبان", t.r[t.signal < middle].mean() > 0 and t.r[t.signal >= middle].mean() > 0),
               ("تراجع المحفظة 10% أو أقل", drawdown[MAIN_ZONE] <= 10)]
-    st.markdown(f"### {'✅ اجتازت' if all(ok for _, ok in checks) else '❌ لم تجتز'} الشروط")
+    st.markdown(f"### {'✅ اجتازت' if all(ok for _, ok in checks) else '❌ لم تجتز'} الشروط (القوية SMC)")
     for name, ok in checks:
         st.write(f"{'✅' if ok else '❌'} {name}")
     st.caption("قائمة الأسهم اختيرت من شركات نجحت، لذلك النتائج التاريخية أعلى من الواقع.")
