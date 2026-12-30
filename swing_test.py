@@ -2,6 +2,8 @@
 اختبار طريقة خطي الهايكي آشي مع منطقة الطلب - شراء فقط.
 الخطان = أعلى وأسفل آخر شمعة هايكي مغلقة. الشموع والتنفيذ بالأسعار الحقيقية.
 """
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -18,7 +20,12 @@ MAX_POSITION = 0.2
 MAIN = "4 ساعات + ساعة مع منطقة طلب"
 DAILY = "يومي فقط مع منطقة طلب"
 NOZONE = "4 ساعات + ساعة بدون منطقة"
-RULES = [MAIN, DAILY, NOZONE]
+# فلاتر إضافية فوق قاعدة «بدون منطقة»، حدودها ثابتة قبل رؤية النتائج
+EXTRA = {"بدون منطقة + حجم قوي": "vol_ok",
+         "بدون منطقة + السوق صاعد": "mkt_ok",
+         "بدون منطقة + أقوى من SPY": "rs_ok"}
+RULES = [MAIN, DAILY, NOZONE, *EXTRA]
+WHALE_FILE = Path(__file__).with_name("whales.csv")
 FOLLOW = NOZONE                 # القاعدة التي نتابعها ورقياً
 RECORD_START = "2026-12-29"     # السجل الورقي يحسب من هذا التاريخ
 
@@ -37,7 +44,7 @@ def _download(symbols, interval, period):
                           auto_adjust=True, progress=False, threads=True)
         for s in chunk:
             try:
-                df = raw[s][["Open", "High", "Low", "Close"]].dropna()
+                df = raw[s][["Open", "High", "Low", "Close", "Volume"]].dropna()
             except KeyError:
                 continue
             if not df.empty:
@@ -136,12 +143,15 @@ def prepare(d, h):
     both = above_prev(closes, up1) & np.where(closed >= 0, pos4[closed.clip(0)], False)
     trigger = both & ~np.r_[False, both[:-1]]
 
+    # حجم ساعة الإشارة مقابل متوسط نفس الساعة في آخر 20 جلسة
+    volume = h["Volume"].astype(float)
+    usual = volume.groupby(h.index.time).transform(lambda v: v.shift().rolling(20, min_periods=10).mean())
     d_up, d_low = heikin_lines(d)
     d_close, d_lows = d["Close"].to_numpy(), d["Low"].to_numpy()
     return {
         "dates": dates, "day": d.index.searchsorted(dates), "o": opens, "h": highs, "l": lows, "c": closes,
         "today_low": pd.Series(lows).groupby(dates).cummin().to_numpy(),
-        "trigger": trigger, "closed4": closed, "low4": low4, "day_last": day_last,
+        "vol_ok": (volume >= 1.5 * usual).to_numpy(), "trigger": trigger, "closed4": closed, "low4": low4, "day_last": day_last,
         "d_dates": d.index, "d_up": d_up, "d_low": d_low, "d_close": d_close, "d_lows": d_lows,
         "d_pos": above_prev(d_close, d_up), "zones": demand_zones(d),
         "rank": (d["Close"] / d["Close"].shift(126) - 1).to_numpy(),
@@ -166,7 +176,92 @@ def entry_signal(p, i, rule):
         return None
     if rule == MAIN and not in_zone(p["zones"], day, p["c"][i], p["d_lows"], p["today_low"][i]):
         return None
+    if rule in EXTRA and not p[EXTRA[rule]][i]:
+        return None
     return p["low4"][p["closed4"][i] - 1]  # الخط الأحمر لفريم 4 ساعات
+
+
+def add_market(prep):
+    """فلترا السوق والقوة النسبية، من إغلاق اليوم السابق فقط."""
+    spy = prep.get("SPY")
+    if spy is not None:
+        close = pd.Series(spy["d_close"], index=spy["d_dates"])
+        up = close > close.rolling(50).mean()
+        strength = pd.Series(spy["rank"], index=spy["d_dates"])
+    for p in prep.values():
+        ok_mkt, ok_rs = np.zeros(len(p["c"]), bool), np.zeros(len(p["c"]), bool)
+        if spy is not None:
+            prev = p["day"] - 1
+            have = prev >= 0
+            days = p["d_dates"][prev[have]]
+            ok_mkt[have] = up.reindex(days, method="ffill").fillna(False).to_numpy(bool)
+            ok_rs[have] = p["rank"][prev[have]] > strength.reindex(days, method="ffill").to_numpy()
+        p["mkt_ok"], p["rs_ok"] = ok_mkt, ok_rs
+
+
+def options_activity(symbol):
+    """حجم عقود Call و Put المنتهية خلال 45 يوماً (من Yahoo). None إذا لم تتوفر."""
+    try:
+        ticker = yf.Ticker(symbol)
+        today = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
+        calls = puts = 0.0
+        for expiry in ticker.options:
+            if 0 <= (pd.Timestamp(expiry) - today).days <= 45:
+                chain = ticker.option_chain(expiry)
+                calls += float(chain.calls["volume"].fillna(0).sum())
+                puts += float(chain.puts["volume"].fillna(0).sum())
+    except Exception:
+        return None
+    return int(calls), int(puts)
+
+
+def verdict(calls, puts):
+    if calls + puts < 500:
+        return "⚪ لا يكفي"
+    if calls >= 1.5 * puts:
+        return "✅ يؤيد"
+    if puts >= 1.5 * calls:
+        return "❌ يعاكس"
+    return "➖ غير واضح"
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def options_line(symbol):
+    found = options_activity(symbol)
+    if found is None:
+        return "🐋 نشاط الأوبشن: غير متوفر الآن"
+    calls, puts = found
+    return f"🐋 نشاط الأوبشن الآن: Call {calls:,} مقابل Put {puts:,} ← **{verdict(calls, puts)}**"
+
+
+def read_whales():
+    if not WHALE_FILE.exists():
+        return pd.DataFrame(columns=["symbol", "signal_date", "recorded_at", "calls", "puts", "verdict"])
+    return pd.read_csv(WHALE_FILE, dtype={"signal_date": str})
+
+
+def show_whales(trades):
+    """مقارنة نتائج الصفقات حسب نشاط الأوبشن المسجل وقت الإشارة."""
+    st.subheader("🐋 هل يفيد نشاط الأوبشن؟")
+    saved = read_whales()
+    if saved.empty:
+        st.write("لا يوجد تسجيل بعد. يبدأ بعد تركيب whales.py و whales.yml في GitHub.")
+        return
+    found = dict(zip(zip(saved["symbol"], saved["signal_date"]), saved["verdict"]))
+    groups = {}
+    for t in trades:
+        key = (t["symbol"], f"{t['signal']:%Y-%m-%d}")
+        if key in found:
+            groups.setdefault(found[key], []).append(t)
+    rows = []
+    for name, items in groups.items():
+        closed = [t["r"] for t in items if t["why"] != "مفتوحة"]
+        rows.append({"النشاط وقت الإشارة": name, "مستمرة": len(items) - len(closed), "مغلقة": len(closed),
+                     "نسبة النجاح": f"{np.mean([r > 0 for r in closed]) * 100:.0f}%" if closed else "-",
+                     "متوسط R": f"{np.mean(closed):+.2f}" if closed else "-"})
+    if rows:
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.caption(f"الإشارات المسجلة: {len(saved)}. لا تحكم قبل 30 صفقة مغلقة على الأقل.")
 
 
 def simulate(symbol, p, rule, cost_pct):
@@ -246,6 +341,7 @@ def curve_stats(curve):
 
 
 def run_backtest(data, prep, risk_pct, cost_pct):
+    add_market(prep)
     calendar = pd.DatetimeIndex(sorted(set().union(*[set(p["dates"]) for p in prep.values()])))
     closes = pd.DataFrame({s: d["Close"] for s, (d, _) in data.items()}).reindex(calendar).ffill()
     rows, checks, all_trades = [], {}, {}
@@ -341,6 +437,7 @@ def card(symbol, price, stop, df, capital, risk):
         st.markdown(f"### {symbol}")
         st.markdown(f"سعر الإشارة **{price:.2f}** | الوقف **{stop:.2f}** ({(stop / price - 1) * 100:.1f}%)")
         st.markdown(f"الكمية: **{shares}** سهم (≈ {shares * price:,.0f}$)")
+        st.markdown(options_line(symbol))
         st.link_button("فتح في TradingView",
                        f"https://www.tradingview.com/chart/?symbol={app.TV_CODES.get(symbol, symbol)}&interval=240",
                        use_container_width=True)
@@ -358,6 +455,7 @@ def open_card(t, df):
         st.markdown(f"الربح **{pct:+.1f}%** ({r:+.2f}R) | الوقف **{t['stop']:.2f}**")
         if pd.notna(t["line"]):
             st.markdown(f"خط الخروج اليومي: **{t['line']:.2f}**")
+        st.markdown(options_line(t["symbol"]))
         st.link_button("فتح في TradingView",
                        f"https://www.tradingview.com/chart/?symbol={app.TV_CODES.get(t['symbol'], t['symbol'])}&interval=D",
                        use_container_width=True)
@@ -406,6 +504,8 @@ def show_follow(data, prep, capital, risk, cost):
     show_stats(f"السجل الجديد (دخلت من {RECORD_START}) — هذا الذي نحكم به", new)
     show_stats(f"آخر {days} يوماً (فيها صفقات محسوبة من الماضي) — للاطلاع", shown)
     st.caption("النسبة من الصفقات المغلقة فقط. في أول الأيام تظهر الخسائر أسرع من الأرباح، لأن الرابحة تبقى مستمرة أطول.")
+
+    show_whales(new)
 
     older = [t for t in trades if t["why"] == "مفتوحة" and t["entry_date"] < last - pd.Timedelta(days=days)]
     if older:
