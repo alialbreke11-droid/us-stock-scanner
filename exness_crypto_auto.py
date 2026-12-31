@@ -96,6 +96,7 @@ SYMBOLS_MAP = {
 
 EXEC_TF = "15m"
 HTF_TF = "4h"
+SCREEN_NAME = "كارلوس إكسنيس (Unicorn 15m/4h)"
 MIN_UNICORN_SCORE = 65        # يطابق الباك تست (65+ للتسجيل، 80+ للتنبيه A+)
 MIN_SCORE_TO_ALERT = 80
 SL_COOLDOWN_HOURS = 12        # فترة تهدئة بعد الوقف
@@ -845,6 +846,7 @@ def update_open_trades(df: pd.DataFrame, sent_keys: set[str]) -> tuple[bool, boo
                 ckey = f"CLOSE|{df.at[idx, 'id']}|SL"
                 if ckey not in sent_keys:
                     msg = (
+                        f"📺 <b>شاشة: {SCREEN_NAME}</b>\n"
                         f"🛑 <b>وقف خسارة — {sym} ({direction})</b>\n"
                         f"النتيجة: <b>-1.00R</b> عند <code>{_fmt_price(sl)}</code>\n"
                         f"{weekly_stats_line(df)}"
@@ -864,6 +866,7 @@ def update_open_trades(df: pd.DataFrame, sent_keys: set[str]) -> tuple[bool, boo
                 t1k = f"CLOSE|{df.at[idx, 'id']}|TP1"
                 if t1k not in sent_keys:
                     msg = (
+                        f"📺 <b>شاشة: {SCREEN_NAME}</b>\n"
                         f"🎯 <b>هدف 1 تحقق — {sym} ({direction})</b>\n"
                         f"العائد: <b>+{r_mult:.2f}R</b> عند <code>{_fmt_price(tp1)}</code>\n"
                         f"{weekly_stats_line(df)}"
@@ -981,7 +984,8 @@ def main() -> None:
                     fut_line = f"\n📊 فيوتشر: {' | '.join(fut_parts)}" if fut_parts else ""
                     ai_line = f"\n🤖 AI ({it['ai_verdict']}): {it['ai_reason']}" if it["ai_reason"] else ""
                     msg = (
-                        f"🦄 <b>EXNESS UNICORN (15m/4h) — {sym}</b> | {dir_icon}\n"
+                        f"📺 <b>شاشة: {SCREEN_NAME}</b>\n"
+                        f"🦄 <b>{sym}</b> | {dir_icon}\n"
                         f"⭐ التقييم: <b>{it['score_100']}% ({it['score_10']}/10)</b> | {init_st} | {('🇺🇸 أسهم أمريكية' if it.get('is_stock') else ('🥇 ذهب' if it.get('is_gold') else 'BTC: ' + it['btc_gate']))}\n"
                         f"📥 الدخول: <code>{_fmt_price(it['entry'])}</code>\n"
                         f"🛑 الوقف (مع السبريد): <code>{_fmt_price(it['stop_loss'])}</code>\n"
