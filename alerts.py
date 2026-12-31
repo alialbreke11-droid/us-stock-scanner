@@ -6,20 +6,22 @@ import urllib.request
 
 import pandas as pd
 
+import explosion as boom
 import momentum as m
 
 SENT_FILE = "alerts_sent.csv"
 COST_PCT = 0.05
 RISK_PCT = 1.0
 SCREEN = "📺 شاشة: العرض والطلب"
+BOOM_SCREEN = "📺 شاشة: الانفجار (الكبيرة، تجربة ورقية)"
 SUMMARY_CRON = "0 13 * * 1-5"  # نفس السطر في alerts.yml (4:00 عصراً بالرياض)
 
 
-def send(text):
+def send(text, screen=SCREEN):
     token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
         raise SystemExit("أضف TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID في أسرار GitHub")
-    data = urllib.parse.urlencode({"chat_id": chat.strip(), "text": f"{SCREEN}\n{text}"}).encode()
+    data = urllib.parse.urlencode({"chat_id": chat.strip(), "text": f"{screen}\n{text}"}).encode()
     try:
         with urllib.request.urlopen(f"https://api.telegram.org/bot{token.strip()}/sendMessage",
                                     data=data, timeout=30) as reply:
@@ -101,6 +103,24 @@ def summary(trades, bars):
     return messages + [text]
 
 
+def boom_events():
+    """تنبيهات الانفجار للكبيرة: اختراق جديد، ثم هدف أو وقف أو انتهاء المدة."""
+    last, trades, new = boom.paper_now()
+    out = [(f"boom|signal|{s['symbol']}|{s['date']:%Y-%m-%d}",
+            f"🚀 اختراق: {s['symbol']} (الدرجة قبله {s['score']}/10)\n"
+            f"دخول ورقي بافتتاح الجلسة القادمة (آخر إغلاق {s['price']:.2f})\n"
+            f"الوقف ≈ {s['stop']:.2f} | الهدف ≈ {s['target']:.2f}\n"
+            f"تلغى إذا افتتح فوق {s['limit']:.2f}\n"
+            f"أقصى مدة {boom.HOLD} جلسات\n{m.earnings_note(s['symbol'])[1]}") for s in new]
+    icons = {"هدف": "🎯", "وقف": "🔴", "انتهاء المدة": "⏱️"}
+    for t in trades:
+        if t["why"] in icons and (last - t["exit_date"]).days <= 5:
+            out.append((f"boom|exit|{t['symbol']}|{t['entry_date']:%Y-%m-%d}",
+                        f"{icons[t['why']]} {t['symbol']}: {t['why']} ({t['r']:+.2f}R) بتاريخ {t['exit_date']:%Y-%m-%d}\n"
+                        f"الدخول {t['entry']:.2f} | الخروج الورقي {t['exit']:.2f}"))
+    return last, out
+
+
 def main():
     symbols = tuple(dict.fromkeys(m.symbol_list() + ["SPY"]))
     bars, loaded = m.load_bars(symbols)
@@ -125,6 +145,15 @@ def main():
         for key, text in new:
             send(text)
             sent.add(key)
+        # الانفجار بعد رسائل العرض والطلب، حتى لا يعطلها أي خطأ فيه
+        last, found = boom_events()
+        found = [(key, text) for key, text in found if key not in sent]
+        if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            send(f"✅ الربط يعمل. آخر جلسة {last:%Y-%m-%d}، تنبيهات جديدة: {len(found)}", BOOM_SCREEN)
+        for key, text in found:
+            send(text, BOOM_SCREEN)
+            sent.add(key)
+        new += found
     finally:
         pd.DataFrame({"key": sorted(sent)}).to_csv(SENT_FILE, index=False)
     print(f"أرسلت {len(new)} تنبيه")
