@@ -1,4 +1,4 @@
-"""تنبيهات تليجرام: إشارة جديدة، وصول هدف، ضرب وقف. يشغله GitHub Actions بعد إغلاق السوق."""
+"""تنبيهات تليجرام: إشارة جديدة، وصول هدف، ضرب وقف (بعد الإغلاق) وملخص الصفقات المفتوحة (قبل الافتتاح)."""
 import json
 import os
 import urllib.parse
@@ -10,13 +10,16 @@ import momentum as m
 
 SENT_FILE = "alerts_sent.csv"
 COST_PCT = 0.05
+RISK_PCT = 1.0
+SCREEN = "📺 شاشة: العرض والطلب"
+SUMMARY_CRON = "0 13 * * 1-5"  # نفس السطر في alerts.yml (4:00 عصراً بالرياض)
 
 
 def send(text):
     token, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
         raise SystemExit("أضف TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID في أسرار GitHub")
-    data = urllib.parse.urlencode({"chat_id": chat.strip(), "text": text}).encode()
+    data = urllib.parse.urlencode({"chat_id": chat.strip(), "text": f"{SCREEN}\n{text}"}).encode()
     try:
         with urllib.request.urlopen(f"https://api.telegram.org/bot{token.strip()}/sendMessage",
                                     data=data, timeout=30) as reply:
@@ -27,6 +30,14 @@ def send(text):
         raise SystemExit("رفض تليجرام الرسالة")
 
 
+def size_line(entry, stop):
+    """حجم الصفقة كنسبة من المحفظة على مخاطرة RISK_PCT."""
+    if entry <= stop:
+        return ""
+    size = min(RISK_PCT / 100 * entry / (entry - stop), m.sw.MAX_POSITION) * 100
+    return f"حجم الصفقة: {size:.0f}% من المحفظة (مخاطرة لا تتجاوز {RISK_PCT:g}% عند الوقف)"
+
+
 def events(trades, signals, recent):
     """(مفتاح فريد، نص الرسالة) لأحداث آخر الجلسات."""
     out = []
@@ -34,9 +45,11 @@ def events(trades, signals, recent):
         t1, t2, t3 = s["targets"]
         out.append((f"signal|{s['method']}|{s['symbol']}|{s['date']:%Y-%m-%d}",
                     f"🆕 إشارة شراء: {s['symbol']} ({s['method']}، درجة {s['grade']})\n"
-                    f"السعر {s['price']:.2f} | الوقف {s['stop']:.2f}\n"
-                    f"الأهداف {t1:.2f} / {t2:.2f} / {t3:.2f}\n"
-                    f"الدخول بافتتاح الجلسة القادمة\n{m.earnings_note(s['symbol'])[1]}"))
+                    f"الدخول: بافتتاح الجلسة القادمة (آخر إغلاق {s['price']:.2f})\n"
+                    f"الوقف: {s['stop']:.2f}\n"
+                    f"الأهداف: {t1:.2f} / {t2:.2f} / {t3:.2f}\n"
+                    f"{size_line(s['price'], s['stop'])}\n"
+                    f"{m.earnings_note(s['symbol'])[1]}"))
     for method in m.METHODS:
         for t in trades[method, m.THIRDS]:
             if t["entry_date"] < pd.Timestamp(m.RECORD_START):
@@ -51,8 +64,41 @@ def events(trades, signals, recent):
                 icon = "🔴" if stopped else "🎯"
                 out.append((f"{name}|{method}|{t['symbol']}|{t['entry_date']:%Y-%m-%d}",
                             f"{icon} {t['symbol']} وصل {name} ({method}) بتاريخ {date:%Y-%m-%d}\n"
-                            f"الدخول {t['entry']:.2f} | سعر التنفيذ الورقي {price:.2f}"))
+                            f"الدخول {t['entry']:.2f} | سعر التنفيذ الورقي {price:.2f}\n"
+                            f"الوقف {t['stop']:.2f} | الأهداف "
+                            + " / ".join(f"{x:.2f}" for x in t["targets"])))
     return out
+
+
+def summary(trades, bars):
+    """رسائل ملخص صفقات السجل المفتوحة، مع تحذير الأرباح."""
+    opened = [t for method in m.METHODS for t in trades[method, m.THIRDS] if t["open"]]
+    mine = sorted((t for t in opened if t["entry_date"] >= pd.Timestamp(m.RECORD_START)),
+                  key=lambda t: t["symbol"])
+    older = len(opened) - len(mine)
+    note = f"\n(لا يشمل {older} صفقة محسوبة من قبل بدء السجل)" if older else ""
+    if not mine:
+        return [f"📋 ملخص قبل الافتتاح\nلا توجد صفقات مفتوحة في السجل.{note}"]
+    blocks = []
+    for t in mine:
+        price = float(bars[t["symbol"]]["Close"].iat[-1])
+        hit = min(t["hit"], 2)
+        goal = t["targets"][hit]
+        block = (f"• {t['symbol']} ({t['method']})\n"
+                 f"الدخول {t['entry']:.2f} | الإغلاق {price:.2f} ({(price / t['entry'] - 1) * 100:+.1f}%)\n"
+                 f"الوقف {t['stop']:.2f} (يبعد {(1 - t['stop'] / price) * 100:.1f}%)\n"
+                 f"هدف {hit + 1}: {goal:.2f} (باقي {(goal / price - 1) * 100:.1f}%)")
+        soon, warning = m.earnings_note(t["symbol"])
+        if soon:
+            block += f"\n{warning}"
+        blocks.append(block)
+    messages, text = [], f"📋 ملخص قبل الافتتاح: {len(mine)} صفقة مفتوحة{note}"
+    for block in blocks:
+        if len(text) + len(block) > 3500:  # حد رسالة تليجرام 4096
+            messages.append(text)
+            text = "📋 تكملة الملخص"
+        text += "\n\n" + block
+    return messages + [text]
 
 
 def main():
@@ -63,10 +109,18 @@ def main():
     trades, signals, _ = m.results(symbols, COST_PCT)
     days = sorted(set().union(*[set(d.index) for d in bars.values()]))
 
+    if os.environ.get("SCHEDULE") == SUMMARY_CRON:
+        for text in summary(trades, bars):
+            send(text)
+        print("أرسلت الملخص")
+        return
+
     sent = set(pd.read_csv(SENT_FILE)["key"]) if os.path.exists(SENT_FILE) else set()
     new = [(key, text) for key, text in events(trades, signals, set(days[-3:])) if key not in sent]
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         send(f"✅ الربط يعمل. آخر جلسة {days[-1]:%Y-%m-%d}، تنبيهات جديدة: {len(new)}")
+        for text in summary(trades, bars):
+            send(text)
     try:
         for key, text in new:
             send(text)
