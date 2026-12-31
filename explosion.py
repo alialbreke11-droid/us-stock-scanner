@@ -160,7 +160,7 @@ def signals(f, rule):
 def simulate(symbol, d, f, rule, cost_pct, keep_open=False):
     """دخول بافتتاح اليوم التالي. إذا لمس الوقف والهدف في يوم واحد يحسب الوقف."""
     o, h, lo, c = (d[k].to_numpy(float) for k in ("Open", "High", "Low", "Close"))
-    atr, sig, before = f["atr"].to_numpy(), signals(f, rule), f["before"].to_numpy()
+    atr, sig, before = f["atr"].to_numpy(), rule if isinstance(rule, np.ndarray) else signals(f, rule), f["before"].to_numpy()
     out, i, n = [], 0, len(d)
     while i < n - 1:
         e = i + 1
@@ -404,6 +404,9 @@ def show(risk_pct):
     groups = {**{s: LARGE for s in large}, **{s: SMALL for s in small}}
     for s in mine:
         groups.setdefault(s, MINE)
+    import refine  # هنا لأن refine يستورد هذا الملف
+    for s in refine.read_decisions()["symbol"]:  # لقياس قرارات أسهم خرجت من القوائم
+        groups.setdefault(s, MINE)
     groups.pop("SPY", None)
     with st.spinner("جاري التحميل (قد يأخذ دقيقة أو دقيقتين)..."):
         bars = load(tuple(sorted(groups)) + ("SPY",))
@@ -434,6 +437,9 @@ def show(risk_pct):
                                 "السعر": f"{r['price']:.2f}", "المقاومة": f"{r['top']:.2f}",
                                 "الماكدي": "انفراج" if r["touch_x"] else "سكويز" if r["tight"] else "-"} for r in shown]),
                  use_container_width=True, hide_index=True)
+
+    if st.toggle("🧠 التنقية اليدوية (SMC)", key="refine-on"):
+        refine.show(bars, feats, rows, groups, mine, last)
 
     # القوائم الثابتة، حتى لا يغير تعديل القائمة من الشاشة ما في السجل
     for title, names, rule, cost_pct, note in [
