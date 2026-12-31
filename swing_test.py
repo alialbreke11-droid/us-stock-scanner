@@ -514,8 +514,13 @@ def show_follow(data, prep, capital, risk, cost):
 
 
 def main():
-    st.set_page_config(page_title="اختبار خطي الهايكي", page_icon="🧪", layout="wide")
+    st.set_page_config(page_title="SMC والهايكي", page_icon="🧠", layout="wide")
     st.markdown("<style>.block-container{direction:rtl;text-align:right}</style>", unsafe_allow_html=True)
+    # المختارة فقط هي التي تحمل بياناتها
+    if st.radio("الشاشة", ["🧠 SMC", "🧪 الهايكي"], horizontal=True, key="screen") == "🧠 SMC":
+        import smc  # هنا لأن smc يستورد هذا الملف
+        smc.body()
+        return
     st.title("🧪 خطا الهايكي + منطقة الطلب")
     st.caption("شراء فقط. دخول بإغلاق فوق الخط الأعلى على 4 ساعات والساعة. وقف تحت خط 4 ساعات، "
                "وخروج بإغلاق يومي تحت الخط اليومي.")
