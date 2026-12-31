@@ -36,7 +36,9 @@ RULES = ["درجة 7+ ثم اختراق", "اختراق بدون شرط الدر
 BASE = RULES[1:]          # للمقارنة فقط
 EMA = 20                  # المتوسط الأسي للصغيرة
 EARLY, CROSS_MA, CROSS_MACD = "وصول 7+ بدون انتظار", f"درجة 7+ ثم تجاوز متوسط {EMA}", "درجة 7+ ثم تقاطع الماكدي"
-CANDIDATES = {LARGE: [RULES[0]], SMALL: [RULES[0], CROSS_MA, CROSS_MACD, EARLY]}
+TOUCH = "تلامس خطي الماكدي ثم انفراج صاعد"  # السكويز، بدون شرط الدرجة
+TOUCH_DAYS, TOUCH_ATR = 4, 0.10  # الخطان ملتصقان 4 أيام: المسافة بينهما لا تتجاوز 0.1 ATR
+CANDIDATES = {LARGE: [RULES[0], TOUCH], SMALL: [RULES[0], CROSS_MA, CROSS_MACD, EARLY, TOUCH]}
 RECORD_START = "2026-12-31"  # السجل الورقي للكبيرة: الدخول من هذا التاريخ
 
 
@@ -88,6 +90,9 @@ def features(d, spy_close):
     line = macd.ewm(span=9, adjust=False).mean()
     f["ma_x"] = (c > ema) & (prev <= ema.shift())
     f["macd_x"] = (macd > line) & (macd.shift() <= line.shift())
+    gap = (macd - line) / atr
+    f["tight"] = gap.abs().rolling(TOUCH_DAYS).max() <= TOUCH_ATR
+    f["touch_x"] = f["tight"].shift(fill_value=False) & (gap > TOUCH_ATR)
     f["early"] = (f["score"] >= READY) & (f["score"].shift() < READY)
     # نتيجة الأيام التالية، للاختبار فقط ولا تدخل في الدرجة
     entry = o.shift(-1)
@@ -103,6 +108,8 @@ def signals(f, rule):
         return (ok & f["break"] & (f["before"] >= READY)).to_numpy()
     if rule in (CROSS_MA, CROSS_MACD):  # الدرجة وصلت 7 خلال آخر 3 أيام قبل التجاوز
         return (ok & f["ma_x" if rule == CROSS_MA else "macd_x"] & (f["before"] >= READY)).to_numpy()
+    if rule == TOUCH:
+        return (ok & f["touch_x"]).to_numpy()
     if rule == EARLY:
         return (ok & f["early"]).to_numpy()
     if rule == RULES[1]:
@@ -272,7 +279,7 @@ def live_rows(bars, feats, groups):
         price = float(bars[s]["Close"].iat[-1])
         rows.append({"symbol": s, "group": groups[s], "score": int(row["score"]), "state": state(row),
                      "price": price, "top": float(row["top"]), "atr": float(row["atr"]), "vol_x": float(row["vol_x"]),
-                     "liquid": bool(row["liquid"]),
+                     "liquid": bool(row["liquid"]), "tight": bool(row["tight"]), "touch_x": bool(row["touch_x"]),
                      "yes": [k for k in PARTS if row[k] > 0], "no": [k for k in PARTS if row[k] == 0]})
     order = {"🚀 اختراق": 0, "🟡 استعداد": 1, "⚪ مراقبة": 2}
     return last, sorted(rows, key=lambda r: (order[r["state"]], -r["score"], r["symbol"]))
@@ -285,6 +292,10 @@ def card(r):
         st.markdown(f"مسافة الوقف في الاختبار: {STOP_ATR * r['atr']:.2f} ({STOP_ATR * r['atr'] / r['price'] * 100:.1f}%)")
         st.markdown("✅ " + ("، ".join(r["yes"]) or "لا شيء"))
         st.markdown("▫️ ناقص: " + ("، ".join(r["no"]) or "لا شيء"))
+        if r["touch_x"]:
+            st.markdown("🧲 خطا الماكدي انفرجا للأعلى بعد تلامس (تحت الاختبار)")
+        elif r["tight"]:
+            st.markdown("🧲 خطا الماكدي متلامسان الآن (تحت الاختبار)")
         if r["group"] != LARGE:
             st.markdown("🧪 للمراقبة فقط، قاعدة الصغيرة لم تنجح بعد")
         elif r["state"] == "🟡 استعداد":
@@ -366,7 +377,8 @@ def show(risk_pct):
     for r in best[:8]:
         card(r)
     st.dataframe(pd.DataFrame([{"الرمز": r["symbol"], "الدرجة": r["score"], "الحالة": r["state"], "الحجم": r["group"],
-                                "السعر": f"{r['price']:.2f}", "المقاومة": f"{r['top']:.2f}"} for r in shown]),
+                                "السعر": f"{r['price']:.2f}", "المقاومة": f"{r['top']:.2f}",
+                                "الماكدي": "انفراج صاعد" if r["touch_x"] else "تلامس" if r["tight"] else "-"} for r in shown]),
                  use_container_width=True, hide_index=True)
 
     big = [s for s in large_symbols() if s in feats]  # القائمة الثابتة نفسها التي يستخدمها التنبيه
