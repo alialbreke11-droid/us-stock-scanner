@@ -26,8 +26,7 @@ MOVES = {"لا أرفعه": None, "للدخول عند ربح 1R": (1.0, 0.0), "
 FILL_DAYS = 14    # يلغى أمر الدخول إذا لم يتنفذ خلال أسبوعين
 # الفريم: (فريم الدخول، رمز TradingView للمنطقة، رمزه للدخول)
 FRAMES = {"يومي": ("ساعة", "D", "60"), "4 ساعات": ("15 دقيقة", "240", "15"), "ساعة": ("5 دقائق", "60", "5")}
-CHARTS = {"يومي": "D", "4 ساعات": "240", "ساعة": "60", "15 دقيقة": "15", "5 دقائق": "5"}
-OURS, TRADING = "المنطقة جاهزة", "TradingView للرسم"
+CHARTS = ["يومي", "4 ساعات", "ساعة", "15 دقيقة", "5 دقائق"]
 PIVOT = 2         # القمة أو القاع: أعلى أو أدنى من شمعتين قبلها وبعدها
 LIFE = 150        # عمر المنطقة بالشموع
 NEAR = 1.0        # قريب: أقل من 1 ATR فوق المنطقة
@@ -403,20 +402,15 @@ def zone_line(frame, z):
             f"{z['kind']} فوق {z['level']:.2f} | {touched} | {gap}")
 
 
-def show_chart(s, code, frame, z, get_bars, price, plan):
-    """شارت المنطقة أو شارت الدخول، بأي فاصل. z منطقة الفريم المختار وترسم على كل الفواصل."""
+def show_chart(s, frame, z, get_bars, price, plan):
+    """شارت المنطقة بأي فاصل. z منطقة الفريم المختار وترسم على كل الفواصل."""
     if not st.toggle("📈 الشارت", key=f"chart-{s}"):
         return
-    kind = st.radio("نوع الشارت", [OURS, TRADING], horizontal=True, key=f"chart-kind-{s}")
     pair = [frame, FRAMES[frame][0]]
     span = st.radio("الفاصل", pair + [k for k in CHARTS if k not in pair], horizontal=True, key=f"chart-span-{s}-{frame}")
-    if kind == TRADING:
-        smc_chart.show(smc_chart.tradingview_html(code, CHARTS[span]), 620)
-        st.caption("أدوات الرسم في الجهة الجانبية. الرسم لا يُحفظ بعد إغلاق الصفحة.")
-        return
     d = get_bars(span)
     if d is None or len(d) < 5:
-        st.write("لا توجد بيانات كافية لهذا الفاصل، جرب TradingView للرسم.")
+        st.write("لا توجد بيانات كافية لهذا الفاصل.")
         return
     lines = [(price, "السعر", "#64748b")]
     if plan and plan[0]:
@@ -465,8 +459,7 @@ def show(bars, feats, rows, groups, mine, last, risk_pct):
                 st.markdown(zone_line(frame, z))
             st.markdown(m.earnings_note(s)[1])
             frame = st.selectbox("الفريم الذي ستعمل عليه", list(FRAMES), key=f"frame-{s}")
-            code = app.TV_CODES.get(s, s)
-            link = urllib.parse.quote(code)
+            link = urllib.parse.quote(app.TV_CODES.get(s, s))
             a, b = st.columns(2)
             a.link_button(f"المنطقة: {frame}", f"https://www.tradingview.com/chart/?symbol={link}&interval={FRAMES[frame][1]}",
                           use_container_width=True)
@@ -479,7 +472,7 @@ def show(bars, feats, rows, groups, mine, last, risk_pct):
                 else load_small(names, 15 if span == "15 دقيقة" else 5).get(s))
             if (s, date) in done:
                 with spot:
-                    show_chart(s, code, frame, zones[frame], get_bars, price, None)
+                    show_chart(s, frame, zones[frame], get_bars, price, None)
                 st.write("تم حفظ قرارك لهذه الجلسة.")
                 continue
             choice = st.radio("قرارك", ["لم أقرر", ENTER, WAIT, REJECT], horizontal=True, key=f"pick-{s}-{date}")
@@ -496,7 +489,7 @@ def show(bars, feats, rows, groups, mine, last, risk_pct):
                     now = f"{pd.Timestamp.now(tz='America/New_York'):%Y-%m-%d %H:%M}"
                     picked.append([s, date, choice, reason, frame, r["score"], round(price, 4), now, *plan])
             with spot:
-                show_chart(s, code, frame, zones[frame], get_bars, price, plan)
+                show_chart(s, frame, zones[frame], get_bars, price, plan)
     if picked:
         st.markdown(f"**{len(picked)} قرار لم يُحفظ بعد**")
         st.link_button("💾 احفظ القرارات في GitHub", github_link(picked), type="primary", use_container_width=True)
