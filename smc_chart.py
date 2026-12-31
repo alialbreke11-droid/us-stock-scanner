@@ -1,4 +1,4 @@
-"""شارت التنقية اليدوية: شموع مع منطقة الـOB ومستوى كسر الهيكل، وأداة تحديد منطقتك باللمس. وشارت TradingView للرسم."""
+"""شارت التنقية اليدوية: شموع مع منطقة الـOB ومستوى كسر الهيكل، وأداة تحديد منطقتك باللمس."""
 import json
 
 import streamlit.components.v1 as components
@@ -76,17 +76,6 @@ chart.subscribeClick(e => {
   } else out.textContent = "الآن الحد الثاني";
 });
 </script>"""
-
-
-def tradingview_html(symbol, interval):
-    """شارت TradingView الرسمي مع أدوات الرسم."""
-    config = {"autosize": True, "symbol": symbol, "interval": interval, "timezone": "America/New_York",
-              "theme": "light", "style": "1", "locale": "ar_AE", "hide_side_toolbar": False,
-              "allow_symbol_change": False, "withdateranges": True}
-    return ('<div class="tradingview-widget-container" style="height:600px;width:100%">'
-            '<div class="tradingview-widget-container__widget" style="height:100%;width:100%"></div>'
-            '<script type="text/javascript" src="https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js" async>'
-            + safe(config) + "</script></div>")
 
 
 def show(html, height):
