@@ -1,6 +1,7 @@
 """
 شاشة SMC: الشاشة ترشح، وأنت تحدد الدخول والوقف والهدف على الشارت، وكل تعديل يسجل في سجل الصفقات.
 الـOB: الشمعة صاحبة أدنى قاع قبل الصعود الذي كسر القمة، من الذيل إلى الذيل.
+CHoCH: كسر القمة التي خرج منها آخر قاع. BOS: كسر قمة سابقة مع الاتجاه.
 الأزواج: OB يومي ← دخول ساعة، OB 4 ساعات ← دخول 15 دقيقة، OB ساعة ← دخول 5 دقائق.
 """
 import base64
@@ -26,6 +27,7 @@ FRAMES = {"يومي": "ساعة", "4 ساعات": "15 دقيقة", "ساعة": "
 CHARTS = ["يومي", "4 ساعات", "ساعة", "15 دقيقة", "5 دقائق"]
 TV = {"يومي": "D", "4 ساعات": "240", "ساعة": "60", "15 دقيقة": "15", "5 دقائق": "5"}
 PIVOT = 2         # القمة أو القاع: أعلى أو أدنى من شمعتين قبلها وبعدها
+SWING = 5         # الهيكل الكبير للأسهم الصاعدة: 5 شموع، حتى لا يلغي تراجع صغير الاتجاه
 LIFE = 150        # عمر المنطقة بالشموع
 NEAR = 1.0        # قريب: أقل من 1 ATR فوق المنطقة
 RECENT = 3        # الشمعة العاكسة ضمن آخر 3 شموع مغلقة
@@ -36,30 +38,57 @@ PLAN, LIVE, DONE, VOID = "⏳ تنتظر الدخول", "🟡 مفتوحة", "�
 
 
 # ---------- المناطق ----------
-def order_blocks(d):
-    """(المناطق، ATR، الاتجاه). CHoCH: كسر قمة بعد هيكل هابط. BOS: كسر قمة داخل هيكل صاعد.
-    الكسر يحسب ولو بالذيل. ترجع المناطق التي لم يغلق السعر تحتها فقط."""
+def order_blocks(d, pivot=PIVOT):
+    """(المناطق، ATR، الاتجاه). الكسر يحسب ولو بالذيل. ترجع المناطق التي لم يغلق السعر تحتها فقط.
+    CHoCH: في الهيكل الهابط، كسر القمة التي خرج منها آخر قاع. القمم الصغيرة بعد القاع لا تحسب.
+    BOS: في الهيكل الصاعد، كسر أعلى قمة سابقة بعد تراجع. والقاع الذي خرجت منه أعلى قمة كسره يعيد الهيكل هابطاً."""
     h, lo, c = (d[k].to_numpy(float) for k in ("High", "Low", "Close"))
     atr = x.true_range(d["High"], d["Low"], d["Close"].shift()).rolling(20).mean().to_numpy()
-    size, n = 2 * PIVOT + 1, len(d)
+    size, n = 2 * pivot + 1, len(d)
     is_top = (d["High"] == d["High"].rolling(size, center=True).max()).to_numpy()
     is_low = (d["Low"] == d["Low"].rolling(size, center=True).min()).to_numpy()
-    zones, top, bottom, trend = {}, None, None, 0
-    for i in range(n):
-        j = i - PIVOT - 1  # القمة أو القاع يعرف بعد إغلاق شمعتين
+    zones, tops, lows, trend, edge = {}, [], [], 0, 0  # edge: أدنى قاع في الهابط، أو أعلى قمة في الصاعد
+
+    def before(points):
+        return next((p for p in reversed(points) if p < edge), None)
+
+    def add(kind, top, k, i):
+        if i < n - LIFE or not top < k < i or (c[k + 1:] < lo[k]).any():
+            return
+        gap = next(((h[g - 1], lo[g + 1]) for g in range(k + 1, min(i + 1, n - 1)) if lo[g + 1] > h[g - 1]), None)
+        inside = lo[i + 1:] <= h[k]
+        touches = int((inside & ~np.r_[False, inside[:-1]]).sum()) if len(inside) else 0
+        zones[k] = {"low": lo[k], "high": h[k], "level": h[top], "gap": gap, "touches": touches, "kind": kind,
+                    "date": d.index[k], "top": d.index[top], "broke": d.index[i]}
+
+    for i in range(1, n):
+        j = i - pivot - 1  # القمة أو القاع يعرف بعد إغلاق الشموع التالية له
         if j >= 0:
-            top, bottom = (j if is_top[j] else top), (j if is_low[j] else bottom)
-        if bottom is not None and lo[i] < lo[bottom]:
-            trend, bottom = -1, None
-        if top is not None and h[i] > h[top]:
-            k = top + int(np.argmin(lo[top:i + 1]))
-            if trend and top < k < i and i >= n - LIFE and not (c[k + 1:] < lo[k]).any():
-                gap = next(((h[g - 1], lo[g + 1]) for g in range(k + 1, min(i + 1, n - 1)) if lo[g + 1] > h[g - 1]), None)
-                inside = lo[i + 1:] <= h[k]
-                touches = int((inside & ~np.r_[False, inside[:-1]]).sum()) if len(inside) else 0
-                zones[k] = {"low": lo[k], "high": h[k], "level": h[top], "gap": gap, "touches": touches,
-                            "kind": "CHoCH" if trend == -1 else "BOS", "date": d.index[k]}
-            trend, top = 1, None
+            if is_top[j]:
+                tops.append(j)
+            if is_low[j]:
+                lows.append(j)
+        if trend == 0:  # أول كسر يحدد الاتجاه، ولا يعطي منطقة
+            if lows and lo[i] < lo[lows[-1]]:
+                trend, edge = -1, i
+            elif tops and h[i] > h[tops[-1]]:
+                trend, edge = 1, i
+        elif trend == -1:
+            if lo[i] < lo[edge]:
+                edge = i
+                continue
+            top = before(tops)
+            if top is not None and h[i] > h[top]:
+                add("CHoCH", top, edge, i)
+                trend, edge = 1, i
+        else:
+            low = before(lows)
+            if low is not None and lo[i] < lo[low]:
+                trend, edge = -1, i
+            elif h[i] > h[edge]:
+                if edge in tops:  # تراجع بعد القمة ثم كسرها
+                    add("BOS", edge, edge + 1 + int(np.argmin(lo[edge + 1:i + 1])), i)
+                edge = i
     return list(zones.values()), float(atr[-1]), trend
 
 
@@ -180,7 +209,7 @@ def pullback(d, f):
     if days < 2 or drop < 1.5 * atr or not 0.2 <= drop / (float(h.iat[peak]) - leg) <= 0.8:
         return None
     recent = d.tail(400)
-    if order_blocks(recent)[2] != 1:  # الهيكل اليومي انكسر للأسفل
+    if order_blocks(recent, SWING)[2] != 1:  # الهيكل اليومي الكبير انكسر للأسفل
         return None
     z = nearest(recent, price, bos=True)
     if z is None or z["away"] > 3:
@@ -205,7 +234,7 @@ button.on{color:#fff}#ok{background:#0f172a;color:#fff}#ok:disabled{background:#
 const NAMES = {entry: ["الدخول", "#2563eb"], stop: ["الوقف", "#ef4444"], target: ["الهدف", "#16a34a"]};
 const $ = id => document.getElementById(id);
 const send = (type, data) => window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, data), "*");
-let chart = null, series = null, lines = {}, levels = {}, sent = {}, active = null, args = null, last = "", owner = null;
+let chart = null, series = null, lines = {}, levels = {}, sent = {}, active = null, args = null, last = "", owner = null, rev = null;
 const fix = v => v.toFixed(args.digits);
 
 function draw() {
@@ -235,13 +264,13 @@ const nudge = way => { if (!active) { $("info").textContent = "اختر الخط
 $("up").onclick = () => nudge(1);
 $("down").onclick = () => nudge(-1);
 $("ok").onclick = () => { sent = Object.assign({}, levels); active = null; draw();
-  send("streamlit:setComponentValue", {dataType: "json", value: Object.assign({owner: owner}, levels)}); };
+  send("streamlit:setComponentValue", {dataType: "json", value: Object.assign({owner: owner, rev: rev}, levels)}); };
 
 function render(next) {
   const text = JSON.stringify(next);
   if (text === last) return;
   last = text; args = next;
-  if (owner !== args.owner) { owner = args.owner; levels = Object.assign({}, args.levels); sent = Object.assign({}, levels); active = null; }
+  if (owner !== args.owner || rev !== args.rev) { owner = args.owner; rev = args.rev; levels = Object.assign({}, args.levels); sent = Object.assign({}, levels); active = null; }
   if (chart) chart.remove();
   lines = {};
   chart = LightweightCharts.createChart($("c"), {autoSize: true,
@@ -261,8 +290,11 @@ function render(next) {
       if (i && i.priceRange && v.length) { i.priceRange.minValue = Math.min(i.priceRange.minValue, ...v);
         i.priceRange.maxValue = Math.max(i.priceRange.maxValue, ...v); } return i; }});
   series.setData(args.candles.map(c => ({time: c[0], open: c[1], high: c[2], low: c[3], close: c[4]})));
-  if (args.box) series.createPriceLine({price: args.box.level, color: "#a855f7", lineWidth: 1, lineStyle: 2,
-    title: args.box.kind, axisLabelVisible: false});
+  if (args.box && args.box.path.length > 1) {
+    chart.addLineSeries({color: "#a855f7", lineWidth: 2, title: args.box.kind, priceFormat: format, priceLineVisible: false,
+      crosshairMarkerVisible: false}).setData(args.box.path.map(t => ({time: t, value: args.box.level})));
+  } else if (args.box) series.createPriceLine({price: args.box.level, color: "#a855f7", lineWidth: 1, lineStyle: 2,
+    title: args.box.kind, axisLabelVisible: true});
   chart.subscribeClick(e => { if (!active || !e.point) return;
     const p = series.coordinateToPrice(e.point.y);
     if (p !== null && p > 0) { levels[active] = +p.toFixed(args.digits); draw(); } });
@@ -299,18 +331,45 @@ def draw_chart(owner, d, z, levels, live, base):
     if z:
         start = int(z["date"].timestamp())
         box = {"low": float(z["low"]), "high": float(z["high"]), "level": float(z["level"]), "kind": z["kind"],
-               "times": [t for t in times if t >= start] or times[-1:]}
+               "times": [t for t in times if t >= start] or times[-1:],
+               # الخط من القمة المكسورة إلى شمعة الكسر. يوم كامل للفواصل الأصغر من فريم المنطقة
+               "path": [t for t in times if z["top"].timestamp() <= t <= z["broke"].timestamp() + 86400]}
     price = candles[-1][4]
     digits = digits_for(price)
     step = max(round(price * 0.0005, digits), 10.0 ** -digits)
-    got = chart_component()(owner=owner, candles=candles, box=box, levels=levels, live=live, base=base,
+    rev = st.session_state.get(f"rev-{owner}", 0)  # يزيد عند كتابة الأرقام، فيأخذها الشارت بدل خطوطه
+    got = chart_component()(owner=owner, rev=rev, candles=candles, box=box, levels=levels, live=live, base=base,
                             digits=digits, step=step, key=f"chart-{owner}", default=None)
-    if isinstance(got, dict) and got.get("owner") == owner:
+    if isinstance(got, dict) and got.get("owner") == owner and got.get("rev") == rev:
         try:
             return {k: float(got[k]) for k in ("entry", "stop", "target")}
         except (KeyError, TypeError, ValueError):
             pass
     return levels
+
+
+def place(owner, levels, trade):
+    """يضع أرقاماً مكتوبة على الشارت."""
+    st.session_state[f"typed-{owner}" if trade else f"suggest-{owner}"] = levels
+    st.session_state[f"rev-{owner}"] = st.session_state.get(f"rev-{owner}", 0) + 1
+    st.rerun()
+
+
+def type_levels(owner, levels, price, z, trade, live):
+    digits = digits_for(price)
+    with st.expander("⌨️ اكتب الأرقام بدل اللمس"):
+        new = {}
+        for k, name in (("entry", "الدخول"), ("stop", "الوقف"), ("target", "الهدف")):
+            new[k] = float(st.number_input(name, min_value=0.0, value=float(levels[k]), step=10.0 ** -digits, format=f"%.{digits}f",
+                                           disabled=live and k == "entry", key=f"type-{k}-{owner}-{levels[k]}"))
+        fine = 0 < new["stop"] < new["target"] and (live or new["stop"] < new["entry"] < new["target"])
+        if not fine:
+            st.caption("⚠️ الترتيب الصحيح: الوقف، ثم الدخول، ثم الهدف.")
+        if st.button("ضعها على الشارت", key=f"place-{owner}", disabled=not fine or new == levels, use_container_width=True):
+            place(owner, new, trade)
+    if z and z["level"] > max(levels["entry"], levels["stop"]) and abs(z["level"] - levels["target"]) > 10.0 ** -digits / 2:
+        if st.button(f"🎯 ضع الهدف على {z['kind']} ({z['level']:.{digits}f})", key=f"line-{owner}", use_container_width=True):
+            place(owner, {**levels, "target": round(float(z["level"]), digits)}, trade)
 
 
 # ---------- السجل ----------
@@ -353,6 +412,7 @@ def record(symbol, trade_id, action, levels, price, part=100, frame="", note="")
     row = {"time": f"{riyadh():%Y-%m-%d %H:%M:%S.%f}", "id": trade_id, "symbol": symbol, "action": action, **levels,
            "price": round(price, 4), "part": part, "frame": frame, "note": note}
     st.session_state.setdefault("events", []).append(row)
+    st.session_state.pop(f"typed-{trade_id}", None)
     if token():
         error = push([row])
         if not error:
@@ -478,7 +538,7 @@ def stock_view(symbol, capital, risk_pct, trade=None, bos=True):
         st.markdown(f"✅ شمعة عاكسة ({candle['name']}) على {entry_frame}: إغلاق **{candle['close']:.2f}**، ذيلها **{candle['low']:.2f}**"
                     if candle else f"⏳ لا توجد شمعة عاكسة مغلقة على {entry_frame} في آخر {RECENT} شموع")
     if trade:
-        levels = {k: float(trade[k]) for k in ("entry", "stop", "target")}
+        levels = st.session_state.get(f"typed-{owner}") or {k: float(trade[k]) for k in ("entry", "stop", "target")}
     else:  # الاقتراح يثبت لكل سهم حتى لا تتحرك خطوطك مع السعر أو الفاصل
         atr = float(x.true_range(daily["High"], daily["Low"], daily["Close"].shift()).tail(20).mean())
         levels = st.session_state.setdefault(f"suggest-{symbol}", suggest(zones[frame], price, small, daily, atr))
@@ -488,7 +548,10 @@ def stock_view(symbol, capital, risk_pct, trade=None, bos=True):
         return levels, price, frame, hour
     live = bool(trade and trade["status"] == LIVE)
     levels = draw_chart(owner, d, zones[frame], levels, live, float(trade["first"]) if live else None)
-    st.caption("اختر الخط ثم المس الشارت أو استخدم ➕➖، وبعدها اضغط «اعتمد الخطوط». الوقت بتوقيت نيويورك، والجلسة الرسمية فقط.")
+    if live:
+        levels = {**levels, "entry": float(trade["entry"])}  # الدخول المسجل لا يتغير
+    st.caption("اختر الخط ثم المس الشارت أو استخدم ➕➖، وبعدها اضغط «اعتمد الخطوط». البنفسجي يبدأ من القمة المكسورة وينتهي عند كسرها. الوقت بتوقيت نيويورك، والجلسة الرسمية فقط.")
+    type_levels(owner, levels, price, zones[frame], trade, live)
     st.link_button("فتح في TradingView", "https://www.tradingview.com/chart/?" + urllib.parse.urlencode(
         {"symbol": symbol, "interval": TV[span]}), use_container_width=True)
     if not trade:
