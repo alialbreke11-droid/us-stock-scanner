@@ -1,11 +1,10 @@
 """Automated 24/7 Wolfe-Wave Scanner (7-condition BUY setup) + Telegram Alerts + 60-day CSV Journal.
 
-Features:
-- Sends a clearly labeled EARLY WATCH Telegram alert at stage 4/7 (5m sweep) and 5/7 (2m CHoCH)
-  for fresh setups in the last 12h (stored as status='WATCH' inside wolfe_trades.csv for dedup).
-- Sends a full BUY Telegram alert at stage 7/7 (OB+FVG confirmation, R:R >= 1.5) for fresh setups
-  in the last 48h and logs them in wolfe_trades.csv for 60 days (OPEN -> WIN / LOSS).
-- Zero extra files needed; no Streamlit or app.py dependency; strictly causal (no lookahead).
+Rules:
+- Screen name clearly stated on EVERY Telegram alert: 🐺 موجات الذيب (Wolfe Wave)
+- Exactly ONE alert per completed trade (stage 7/7, OB+FVG ON, R:R >= 1.5)
+- Exactly ONE alert when that trade hits TARGET (هدف) or STOP LOSS (وقف)
+- Strict deduplication via `alerted` and `close_alerted` inside wolfe_trades.csv (60-day retention)
 """
 import html
 import os
@@ -15,6 +14,8 @@ import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
+
+SCREEN_NAME = "🐺 موجات الذيب (Wolfe Wave)"
 
 DEFAULT_SYMBOLS = (
     "SPX,NDX,SPY,QQQ,NVDA,AAPL,TSLA,MSFT,AMZN,META,GOOGL,CRWD,RDDT,XOM,ARM,"
@@ -36,7 +37,6 @@ MINUTES = {"2m": 2, "5m": 5, "15m": 15, "1h": 60}
 MIN_RR = 1.5
 COST_PCT = 0.05
 RETENTION_DAYS = 60
-EARLY_WATCH_STAGES = (4, 5)
 CSV_PATH = Path("wolfe_trades.csv")
 CSV_COLS = [
     "id",
@@ -52,6 +52,7 @@ CSV_COLS = [
     "exit_price",
     "R",
     "alerted",
+    "close_alerted",
 ]
 
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -78,7 +79,7 @@ def send_telegram(text_html):
             url,
             json={
                 "chat_id": TG_CHAT,
-                "text": "📺 <b>شاشة: موجة الذيب</b>\n" + text_html,
+                "text": text_html,
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },
@@ -161,8 +162,8 @@ def wolfe_candidates(m15, k=3):
     return out
 
 
-def find_setups(m15, m5, m2, market, min_rr=MIN_RR):
-    """Return setups that reached stage 4, 5 (early watch) or stage 7 (completed)."""
+def find_completed_setups(m15, m5, m2, market, min_rr=MIN_RR):
+    """Return ONLY completed stage-7 setups (strictly causal, OB+FVG ON, R:R >= min_rr)."""
     if min(len(m15), len(m5), len(m2)) < 100 or len(market) < 60:
         return []
     ema = market["Close"].ewm(span=50, adjust=False).mean()
@@ -173,7 +174,7 @@ def find_setups(m15, m5, m2, market, min_rr=MIN_RR):
     o, h, l, c = (m2[x].to_numpy() for x in ["Open", "High", "Low", "Close"])
     swings5_low = causal_fractals(m5, 3, "L")
     swings2_high = causal_fractals(m2, 3, "H")
-    found = []
+    completed = []
 
     for w in wolfe_candidates(m15):
         p1, p2, p3, p4 = w["p"]
@@ -200,21 +201,10 @@ def find_setups(m15, m5, m2, market, min_rr=MIN_RR):
         if sweep is None:
             continue
 
-        # Record stage 4 (5m liquidity sweep complete)
         a = m2.index.searchsorted(m5.index[sweep])
         b = m2.index.searchsorted(end5[sweep])
-        stop_est = float(np.argmin(l[a:b]) * 0 + np.min(l[a:b])) if a < b else float(low5[sweep])
-        found.append({
-            "stage": 4,
-            "signal_time": end5[sweep],
-            "entry": round(float(close5[sweep]), 4),
-            "stop": round(stop_est, 4),
-            "target": "",
-            "rr": "",
-        })
         if a >= b:
             continue
-
         bottom = a + int(np.argmin(l[a:b]))
         stop = float(l[bottom])
 
@@ -230,16 +220,6 @@ def find_setups(m15, m5, m2, market, min_rr=MIN_RR):
                 break
         if choch is None:
             continue
-
-        # Record stage 5 (2m CHoCH / MSS complete)
-        found.append({
-            "stage": 5,
-            "signal_time": end2[choch],
-            "entry": round(float(c[choch]), 4),
-            "stop": round(stop, 4),
-            "target": "",
-            "rr": "",
-        })
 
         block = next(
             (j for j in range(choch - 1, max(bottom - 5, 0), -1) if c[j] < o[j]),
@@ -264,7 +244,7 @@ def find_setups(m15, m5, m2, market, min_rr=MIN_RR):
                 if target > entry > stop:
                     rr = (target - entry) / (entry - stop)
                     if rr >= min_rr:
-                        found.append({
+                        completed.append({
                             "stage": 7,
                             "signal_time": end2[i],
                             "entry": round(entry, 4),
@@ -273,7 +253,7 @@ def find_setups(m15, m5, m2, market, min_rr=MIN_RR):
                             "rr": round(rr, 2),
                         })
                 break
-    return found
+    return completed
 
 
 def load_journal(path=CSV_PATH):
@@ -284,6 +264,8 @@ def load_journal(path=CSV_PATH):
         for col in CSV_COLS:
             if col not in df.columns:
                 df[col] = 7 if col == "stage" else ""
+        for scol in ("id", "symbol", "signal_time", "status", "exit_time", "alerted", "close_alerted"):
+            df[scol] = df[scol].fillna("").astype(str)
         return df[CSV_COLS]
     except Exception:
         return pd.DataFrame(columns=CSV_COLS)
@@ -298,7 +280,41 @@ def prune_60d(df, now=None):
     return df[ts >= cutoff].copy().reset_index(drop=True)
 
 
-def resolve_open_trades(df, frames_m2, cost_pct=COST_PCT):
+def format_open_alert_html(sym, rec):
+    sig_ts = pd.to_datetime(rec["signal_time"], utc=True).tz_convert("Asia/Riyadh")
+    dist_pct = (rec["entry"] - rec["stop"]) / rec["entry"] * 100
+    tv_url = f"https://www.tradingview.com/chart/?symbol={html.escape(sym)}&amp;interval=15"
+    return (
+        f"<b>{SCREEN_NAME}</b>\n"
+        f"📌 صفقة جديدة مكتملة (7/7) — شراء <b>BUY 🟢</b>\n"
+        f"السهم: <b>{html.escape(sym)}</b>\n"
+        f"الدخول: <b>{rec['entry']:.2f}</b>\n"
+        f"وقف الخسارة: <b>{rec['stop']:.2f}</b> ({dist_pct:.2f}%)\n"
+        f"الهدف (EPA 1-4): <b>{rec['target']:.2f}</b>\n"
+        f"العائد/المخاطرة: <b>{rec['rr']:.2f}R</b>\n"
+        f"الوقت: {sig_ts:%Y-%m-%d %H:%M} بتوقيت الرياض\n"
+        f"<a href='{tv_url}'>فتح الشارت على TradingView</a>"
+    )
+
+
+def format_close_alert_html(sym, status, exit_px, r_val, exit_ts):
+    ex_riyadh = pd.to_datetime(exit_ts, utc=True).tz_convert("Asia/Riyadh")
+    if status == "WIN":
+        head = "🎯 تحقق الهدف <b>WIN ✅</b>"
+    else:
+        head = "🛑 ضُرب وقف الخسارة <b>LOSS ❌</b>"
+    return (
+        f"<b>{SCREEN_NAME}</b>\n"
+        f"{head}\n"
+        f"السهم: <b>{html.escape(sym)}</b>\n"
+        f"سعر الخروج: <b>{float(exit_px):.2f}</b>\n"
+        f"صافي النتيجة: <b>{float(r_val):+.2f}R</b>\n"
+        f"الوقت: {ex_riyadh:%Y-%m-%d %H:%M} بتوقيت الرياض"
+    )
+
+
+def resolve_open_trades(df, frames_m2, cost_pct=COST_PCT, notify=True):
+    """Resolve OPEN trades to WIN/LOSS and send AT MOST ONE Telegram close alert per trade."""
     if df.empty:
         return df, 0
     closed_count = 0
@@ -332,11 +348,22 @@ def resolve_open_trades(df, frames_m2, cost_pct=COST_PCT):
             else:
                 continue
             gain = exit_px - entry - (entry + exit_px) * cost_pct / 100
+            r_val = round(gain / risk, 2)
+            exit_iso = after.index[i].isoformat()
             df.at[idx, "status"] = status
-            df.at[idx, "exit_time"] = after.index[i].isoformat()
+            df.at[idx, "exit_time"] = exit_iso
             df.at[idx, "exit_price"] = round(exit_px, 4)
-            df.at[idx, "R"] = round(gain / risk, 2)
+            df.at[idx, "R"] = r_val
             closed_count += 1
+
+            # Exactly ONE close alert ever (only if not previously alerted AND trade was opened/alerted)
+            if notify and str(row["close_alerted"]) != "yes" and str(row["alerted"]) == "yes":
+                if send_telegram(format_close_alert_html(sym, status, exit_px, r_val, exit_iso)):
+                    df.at[idx, "close_alerted"] = "yes"
+                else:
+                    df.at[idx, "close_alerted"] = "err"
+            elif not df.at[idx, "close_alerted"]:
+                df.at[idx, "close_alerted"] = "skip"
             break
     return df, closed_count
 
@@ -378,34 +405,6 @@ def load_batch(symbols, interval, period="60d"):
     return out
 
 
-def format_alert_html(sym, rec):
-    sig_ts = pd.to_datetime(rec["signal_time"], utc=True).tz_convert("Asia/Riyadh")
-    tv_url = f"https://www.tradingview.com/chart/?symbol={html.escape(sym)}&amp;interval=15"
-    stage = int(rec["stage"])
-    if stage == 7:
-        dist_pct = (rec["entry"] - rec["stop"]) / rec["entry"] * 100
-        return (
-            f"🐺 <b>موجة ذيب مكتملة (7/7) — شراء BUY</b>\n"
-            f"السهم: <b>{html.escape(sym)}</b>\n"
-            f"الدخول (إغلاق التأكيد): <b>{rec['entry']:.2f}</b>\n"
-            f"وقف الخسارة: <b>{rec['stop']:.2f}</b> ({dist_pct:.2f}%)\n"
-            f"الهدف (EPA 1-4): <b>{rec['target']:.2f}</b>\n"
-            f"العائد/المخاطرة: <b>{rec['rr']:.2f}R</b>\n"
-            f"الوقت: {sig_ts:%Y-%m-%d %H:%M} بتوقيت الرياض\n"
-            f"<a href='{tv_url}'>فتح الشارت على TradingView</a>"
-        )
-    stage_label = "سحب سيولة 5M مكتمل" if stage == 4 else "CHoCH / MSS 2M مكتمل"
-    return (
-        f"👀 <b>متابعة مبكرة — موجة ذيب ({stage}/7)</b>\n"
-        f"السهم: <b>{html.escape(sym)}</b>\n"
-        f"المرحلة: <b>{stage_label}</b>\n"
-        f"السعر الحالي: <b>{rec['entry']:.2f}</b> | قاع النقطة 5: <b>{rec['stop']:.2f}</b>\n"
-        f"⚠️ ليست إشارة دخول بعد — انتظر تأكيد <b>OB + FVG (7/7)</b>\n"
-        f"الوقت: {sig_ts:%Y-%m-%d %H:%M} بتوقيت الرياض\n"
-        f"<a href='{tv_url}'>مراقبة الشارت على TradingView</a>"
-    )
-
-
 def main():
     symbols = get_symbols()
     now = pd.Timestamp.now(tz="UTC")
@@ -418,63 +417,55 @@ def main():
         return
 
     frames = {tf: load_batch(symbols, tf) for tf in ("15m", "5m", "2m")}
-    df, newly_closed = resolve_open_trades(df, frames["2m"])
+    df, newly_closed = resolve_open_trades(df, frames["2m"], notify=True)
 
     new_rows = []
     entry_cutoff = now - pd.Timedelta(hours=48)
-    watch_cutoff = now - pd.Timedelta(hours=12)
 
     for sym in symbols:
         if any(sym not in frames[tf] or frames[tf][sym].empty for tf in frames):
             continue
         m15, m5, m2 = (frames[tf][sym] for tf in ("15m", "5m", "2m"))
-        setups = find_setups(m15, m5, m2, market, min_rr=MIN_RR)
-        for s in setups:
-            stage = int(s["stage"])
+        for s in find_completed_setups(m15, m5, m2, market, min_rr=MIN_RR):
             sig_iso = s["signal_time"].isoformat()
-            # Keep backward compatibility with earlier stage-7 IDs
-            uid = f"{sym}|{sig_iso}" if stage == 7 else f"{sym}|W{stage}|{sig_iso}"
+            uid = f"{sym}|{sig_iso}"
             if uid in existing_ids:
-                continue
-            # Only log fresh early-watch alerts (avoid filling CSV with old 4/5 stages)
-            if stage in EARLY_WATCH_STAGES and s["signal_time"] < watch_cutoff:
                 continue
             existing_ids.add(uid)
 
-            is_fresh = s["signal_time"] >= (entry_cutoff if stage == 7 else watch_cutoff)
+            is_fresh = s["signal_time"] >= entry_cutoff
             alerted = "no"
             if is_fresh:
-                sent = send_telegram(format_alert_html(sym, s))
-                alerted = "yes" if sent else "err"
+                alerted = "yes" if send_telegram(format_open_alert_html(sym, s)) else "err"
 
             new_rows.append({
                 "id": uid,
                 "symbol": sym,
                 "signal_time": sig_iso,
-                "stage": stage,
+                "stage": 7,
                 "entry": s["entry"],
                 "stop": s["stop"],
                 "target": s["target"],
                 "rr": s["rr"],
-                "status": "OPEN" if stage == 7 else "WATCH",
+                "status": "OPEN",
                 "exit_time": "",
                 "exit_price": "",
                 "R": "",
                 "alerted": alerted,
+                "close_alerted": "",
             })
 
     if new_rows:
         df = pd.concat([df, pd.DataFrame(new_rows)], ignore_index=True)
-        df, closed_new = resolve_open_trades(df, frames["2m"])
+        # Resolve newly discovered trades; notify only if the open alert itself was fresh & sent
+        df, closed_new = resolve_open_trades(df, frames["2m"], notify=True)
         newly_closed += closed_new
 
     df = prune_60d(df, now=now)
     df = df.sort_values("signal_time", ascending=False).reset_index(drop=True)
     df.to_csv(CSV_PATH, index=False)
-    n_watch = sum(1 for r in new_rows if r["status"] == "WATCH")
-    n_full = sum(1 for r in new_rows if r["status"] == "OPEN")
     print(
-        f"[DONE] symbols={len(symbols)} new_7={n_full} new_watch={n_watch} "
+        f"[DONE] symbols={len(symbols)} new_trades={len(new_rows)} "
         f"closed_now={newly_closed} total_rows={len(df)}"
     )
 
