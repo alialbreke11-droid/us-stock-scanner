@@ -439,7 +439,7 @@ def show(risk_pct):
                  use_container_width=True, hide_index=True)
 
     if st.toggle("🧠 التنقية اليدوية (SMC)", key="refine-on"):
-        refine.show(bars, feats, rows, groups, mine, last)
+        refine.show(bars, feats, rows, groups, mine, last, risk_pct)
 
     # القوائم الثابتة، حتى لا يغير تعديل القائمة من الشاشة ما في السجل
     for title, names, rule, cost_pct, note in [
