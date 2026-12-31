@@ -153,7 +153,7 @@ def send_telegram(text: str) -> bool:
     if not tok or not cid:
         return False
     url = f"https://api.telegram.org/bot{tok}/sendMessage"
-    payload = json.dumps({"chat_id": cid, "text": text, "parse_mode": "HTML"}).encode("utf-8")
+    payload = json.dumps({"chat_id": cid, "text": "📺 <b>شاشة: كارلوس إكسنيس</b>\n" + text, "parse_mode": "HTML"}).encode("utf-8")
     try:
         req = urllib.request.Request(
             url,
