@@ -36,8 +36,11 @@ RULES = ["درجة 7+ ثم اختراق", "اختراق بدون شرط الدر
 BASE = RULES[1:]          # للمقارنة فقط
 EMA = 20                  # المتوسط الأسي للصغيرة
 EARLY, CROSS_MA, CROSS_MACD = "وصول 7+ بدون انتظار", f"درجة 7+ ثم تجاوز متوسط {EMA}", "درجة 7+ ثم تقاطع الماكدي"
-TOUCH = "تلامس خطي الماكدي ثم انفراج صاعد"  # السكويز، بدون شرط الدرجة
-TOUCH_DAYS, TOUCH_ATR = 4, 0.10  # الخطان ملتصقان 4 أيام: المسافة بينهما لا تتجاوز 0.1 ATR
+# سكويز الماكدي حسب شرح @BusinessEnroll (يوليو 2022): الماكدي إيجابي ويقترب من السلبي، ثم يكمل إيجابيته
+# بدون تقاطع. الدخول بانفراج الخطين واختراق شمعة المقاومة. الأرقام من اختيارنا، لأنه لم يحددها.
+TOUCH = "سكويز الماكدي ثم انفراج واختراق"
+TOUCH_ATR = 0.10   # تقارب الخطين: المسافة بينهما 0.1 ATR أو أقل
+TOUCH_DAYS = 3     # شموع الضغط التي يخترق السعر قمتها
 CANDIDATES = {LARGE: [RULES[0], TOUCH], SMALL: [RULES[0], CROSS_MA, CROSS_MACD, EARLY, TOUCH]}
 RECORD_START = "2026-12-31"  # السجل الورقي للكبيرة: الدخول من هذا التاريخ
 
@@ -91,8 +94,11 @@ def features(d, spy_close):
     f["ma_x"] = (c > ema) & (prev <= ema.shift())
     f["macd_x"] = (macd > line) & (macd.shift() <= line.shift())
     gap = (macd - line) / atr
-    f["tight"] = gap.abs().rolling(TOUCH_DAYS).max() <= TOUCH_ATR
-    f["touch_x"] = f["tight"].shift(fill_value=False) & (gap > TOUCH_ATR)
+    positive = (gap.rolling(5).min() > 0) & (macd > 0)            # إيجابي بلا انقطاع وفوق الصفر
+    was_wide = gap.rolling(10).max() >= 2 * TOUCH_ATR              # كان الانفراج واضحاً قبل الضغط
+    f["tight"] = positive & was_wide & (gap <= TOUCH_ATR)
+    pressed = f["tight"].astype(int).shift().rolling(TOUCH_DAYS).max() == 1
+    f["touch_x"] = pressed & positive & (gap > gap.shift()) & (c > h.shift().rolling(TOUCH_DAYS).max())
     f["early"] = (f["score"] >= READY) & (f["score"].shift() < READY)
     # نتيجة الأيام التالية، للاختبار فقط ولا تدخل في الدرجة
     entry = o.shift(-1)
@@ -293,9 +299,9 @@ def card(r):
         st.markdown("✅ " + ("، ".join(r["yes"]) or "لا شيء"))
         st.markdown("▫️ ناقص: " + ("، ".join(r["no"]) or "لا شيء"))
         if r["touch_x"]:
-            st.markdown("🧲 خطا الماكدي انفرجا للأعلى بعد تلامس (تحت الاختبار)")
+            st.markdown("🧲 سكويز ثم انفراج واختراق (تحت الاختبار)")
         elif r["tight"]:
-            st.markdown("🧲 خطا الماكدي متلامسان الآن (تحت الاختبار)")
+            st.markdown("🧲 سكويز الآن، انتظر الانفراج والاختراق (تحت الاختبار)")
         if r["group"] != LARGE:
             st.markdown("🧪 للمراقبة فقط، قاعدة الصغيرة لم تنجح بعد")
         elif r["state"] == "🟡 استعداد":
@@ -378,7 +384,7 @@ def show(risk_pct):
         card(r)
     st.dataframe(pd.DataFrame([{"الرمز": r["symbol"], "الدرجة": r["score"], "الحالة": r["state"], "الحجم": r["group"],
                                 "السعر": f"{r['price']:.2f}", "المقاومة": f"{r['top']:.2f}",
-                                "الماكدي": "انفراج صاعد" if r["touch_x"] else "تلامس" if r["tight"] else "-"} for r in shown]),
+                                "الماكدي": "انفراج" if r["touch_x"] else "سكويز" if r["tight"] else "-"} for r in shown]),
                  use_container_width=True, hide_index=True)
 
     big = [s for s in large_symbols() if s in feats]  # القائمة الثابتة نفسها التي يستخدمها التنبيه
