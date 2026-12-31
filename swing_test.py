@@ -536,7 +536,7 @@ def main():
     if missing:
         st.caption("رموز بلا بيانات كافية: " + "، ".join(missing))
 
-    tab_now, tab_test, tab_boom = st.tabs(["📋 متابعة الصفقات", "🧪 الاختبار التاريخي", "💥 الانفجار"])
+    tab_now, tab_test = st.tabs(["📋 متابعة الصفقات", "🧪 الاختبار التاريخي"])
     with tab_test:
         if st.button("🧪 شغل الاختبار", type="primary", use_container_width=True):
             with st.spinner("جاري الاختبار..."):
@@ -557,10 +557,6 @@ def main():
 
     with tab_now:
         show_follow(data, prep, capital, risk, cost)
-
-    with tab_boom:
-        import explosion  # هنا لأن explosion يستورد هذا الملف
-        explosion.show(risk)
 
 
 if __name__ == "__main__":
