@@ -16,7 +16,7 @@ except Exception:
     SYMBOLS_MAP = {}
 
 # ==============================================================================
-# كارلوس إكسنيس ⚡️ — شاشة متابعة وإحصائيات الكريبتو والذهب (1H)
+# كارلوس إكسنيس ⚡️ — شاشة متابعة وإحصائيات الكريبتو والذهب والأسهم الأمريكية
 # ==============================================================================
 st.set_page_config(
     page_title="كارلوس إكسنيس ⚡️ | EXNESS UNICORN 15m/4h",
@@ -231,17 +231,21 @@ def _breakdown(df_closed: pd.DataFrame, col: str, title: str) -> pd.DataFrame:
 # الشريط الجانبي
 with st.sidebar:
     st.header("⚙️ إعدادات العرض")
-    stats_scope = st.radio("نطاق الإحصائيات", ["آخر 7 أيام", "كل السجل"], index=0)
+    stats_scope = st.radio("نطاق الإحصائيات", ["آخر 7 أيام", "كل السجل"], index=1)
     min_score_view = st.slider("الحد الأدنى للتقييم المعروض", 1, 10, 6, step=1)
     market_view = st.radio("السوق", ["الكل", "كريبتو", "أسهم", "ذهب"], index=0)
-    cost_mult = st.slider("مضاعف تكلفة السبريد", 0.0, 3.0, 1.0, step=0.25,
-                          help="1 = السبريد المسجل في البوت لكل رمز. ارفعه إذا كان السبريد الفعلي في Exness أعلى.")
+    cost_mult = st.slider(
+        "مضاعف تكلفة السبريد", 0.0, 3.0, 1.0, step=0.25,
+        help="1 = السبريد المسجل في البوت لكل رمز. ارفعه إذا كان السبريد الفعلي في Exness أعلى.",
+    )
     tok, _ = _get_gh_config()
     st.caption("🟢 GitHub Token مفعّل" if tok else "🟡 يعمل بقراءة Raw العامة")
 
 trades_df, data_src = load_trades()
 if not trades_df.empty:
     trades_df = _add_net(trades_df, cost_mult)
+all_markets_df = trades_df  # تبويب الإحصائيات يفصل الأسواق بنفسه
+if not trades_df.empty:
     if market_view != "الكل":
         trades_df = trades_df[trades_df["market"] == market_view].copy()
 
@@ -294,6 +298,13 @@ with tab1:
                     st_pill = "<span class='pill-gold'>⏳ بانتظار الدخول</span>"
                     bcol = "#334155"
 
+                if r["market"] == "أسهم":
+                    gate_pill = "<span class='pill-neutral'>🇺🇸 أسهم أمريكية</span>"
+                elif r["market"] == "ذهب":
+                    gate_pill = "<span class='pill-neutral'>🥇 ذهب</span>"
+                else:
+                    gate_pill = f"<span class='pill-neutral'>BTC: {r['btc_gate']}</span>"
+
                 fut_bits = []
                 if np.isfinite(r["funding_pct"]):
                     fut_bits.append(f"Funding: {r['funding_pct']:+.4f}%")
@@ -309,7 +320,7 @@ with tab1:
                     f"<div class='ex-card' style='border-color:{bcol};'>"
                     f"<div style='display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:6px;'>"
                     f"<strong style='font-size:1.1rem;'>{r['exness_symbol']} — تقييم {r['score_10']}/10</strong>"
-                    f"<div>{dir_pill} {st_pill} <span class='pill-neutral'>BTC: {r['btc_gate']}</span></div></div>"
+                    f"<div>{dir_pill} {st_pill} {gate_pill}</div></div>"
                     f"<div style='font-size:0.9rem; color:#cbd5e1; line-height:1.85;'>"
                     f"<b>الدخول:</b> <code>{_fmt(r['entry'])}</code> | <b>الوقف:</b> <code>{_fmt(r['stop_loss'])}</code> | "
                     f"<b>هدف 1 (1.5R):</b> <code>{_fmt(r['target_1'])}</code> | <b>هدف 2:</b> <code>{_fmt(r['target_2'])}</code> "
@@ -330,12 +341,13 @@ with tab2:
         f_st = fc2.selectbox("تصفية حسب الحالة", st_opts)
         view_df = trades_df.copy()
         view_df["open_time"] = view_df["open_time"].map(_ksa)
+        view_df["close_time"] = view_df["close_time"].map(_ksa)
         if f_sym != "الكل":
             view_df = view_df[view_df["exness_symbol"] == f_sym]
         if f_st != "الكل":
             view_df = view_df[view_df["status"] == f_st]
         show_cols = [
-            "open_time", "exness_symbol", "direction", "score_10", "entry", "stop_loss",
+            "open_time", "close_time", "exness_symbol", "direction", "score_10", "entry", "stop_loss",
             "target_1", "target_2", "rr_ratio", "status", "r_multiple", "net_r", "ai_verdict", "btc_gate",
         ]
         st.dataframe(
@@ -345,44 +357,48 @@ with tab2:
         )
 
 with tab3:
-    if trades_df.empty:
+    if all_markets_df.empty:
         st.info("لا توجد بيانات كافية للإحصائيات بعد.")
     else:
-        sc_df = trades_df.copy()
-        sc_df["open_dt"] = pd.to_datetime(sc_df["open_time"], errors="coerce")
+        signals_view = st.radio("الإشارات", ["✅ التأكيد فقط", "كل الإشارات"], horizontal=True, key="ex_signals")
+        sc_df = all_markets_df.copy()
+        sc_df["open_dt"] = pd.to_datetime(sc_df["open_time"], errors="coerce", utc=True)
         if stats_scope == "آخر 7 أيام":
-            sc_df = sc_df[sc_df["open_dt"] >= (datetime.now() - timedelta(days=7))].copy()
-        closed_df = sc_df[~sc_df["status"].isin(NON_CLOSED_STATUSES)].copy()
-        wins_df = closed_df[closed_df["net_r"] > 0]
-        win_rate = (len(wins_df) / len(closed_df) * 100.0) if not closed_df.empty else 0.0
-        total_r = float(closed_df["r_multiple"].sum()) if not closed_df.empty else 0.0
-        net_r = float(closed_df["net_r"].sum()) if not closed_df.empty else 0.0
-        avg_r = float(closed_df["net_r"].mean()) if not closed_df.empty else 0.0
+            sc_df = sc_df[sc_df["open_dt"] >= (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=7))].copy()
+        if signals_view == "✅ التأكيد فقط":
+            sc_df = sc_df[sc_df["ai_verdict"] == "تأكيد"].copy()
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("إجمالي الصفقات", len(sc_df))
-        m2.metric("الصفقات المغلقة الفعلية", len(closed_df))
-        m3.metric("نسبة النجاح (Win Rate)", f"{win_rate:.1f}%")
-        m4.metric("الصافي بعد التكلفة", _r(net_r))
-        st.caption(f"قبل التكلفة: {_r(total_r)} | متوسط الصفقة بعد التكلفة: {_r(avg_r)} | التكلفة تقديرية من سبريد كل رمز")
-
-        if not closed_df.empty:
-            st.subheader("🌍 كريبتو مقابل أسهم")
-            st.dataframe(_breakdown(closed_df, "market", "السوق"), use_container_width=True, hide_index=True)
-            ca, cb = st.columns(2)
-            with ca:
-                st.subheader("📈 شراء مقابل بيع")
+        for label, market in [("🪙 الكريبتو", "كريبتو"), ("🇺🇸 الأسهم الأمريكية", "أسهم"), ("🥇 الذهب", "ذهب")]:
+            part = sc_df[sc_df["market"] == market]
+            closed_df = part[~part["status"].isin(NON_CLOSED_STATUSES)].copy()
+            st.divider()
+            st.subheader(label)
+            if part.empty:
+                st.write("لا توجد صفقات بعد.")
+                continue
+            total = len(closed_df)
+            wins = int((closed_df["net_r"] > 0).sum())
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("كل الصفقات", len(part))
+            m2.metric("الرابحة من المغلقة", f"{wins} من {total}")
+            m3.metric("نسبة النجاح", f"{wins / total * 100:.1f}%" if total else "-")
+            m4.metric("الصافي بعد التكلفة", _r(float(closed_df["net_r"].sum())) if total else "-")
+            if not total:
+                st.caption("لم تغلق أي صفقة بعد.")
+                continue
+            st.caption(
+                f"قبل التكلفة: {_r(float(closed_df['r_multiple'].sum()))} | "
+                f"متوسط الصفقة بعد التكلفة: {_r(float(closed_df['net_r'].mean()))}"
+            )
+            if total < 30:
+                st.caption(f"⚠️ العينة صغيرة ({total} صفقة مغلقة)، لا تحكم على النسبة قبل 30 على الأقل.")
+            with st.expander("التفاصيل"):
+                st.markdown("**شراء مقابل بيع**")
                 st.dataframe(_breakdown(closed_df, "direction", "الاتجاه"), use_container_width=True, hide_index=True)
-            with cb:
-                st.subheader("🤖 أداء تقييم الذكاء الاصطناعي")
-                st.dataframe(_breakdown(closed_df, "ai_verdict", "حكم AI"), use_container_width=True, hide_index=True)
-
-            cc, cd = st.columns(2)
-            with cc:
-                st.subheader("🪙 أداء كل رمز (Exness)")
+                if signals_view == "كل الإشارات":
+                    st.markdown("**حسب حكم AI**")
+                    st.dataframe(_breakdown(closed_df, "ai_verdict", "حكم AI"), use_container_width=True, hide_index=True)
+                st.markdown("**حسب الرمز**")
                 st.dataframe(_breakdown(closed_df, "exness_symbol", "الرمز"), use_container_width=True, hide_index=True)
-            with cd:
-                st.subheader("⭐ أداء حسب التقييم")
+                st.markdown("**حسب التقييم**")
                 st.dataframe(_breakdown(closed_df, "score_10", "التقييم (من 10)"), use_container_width=True, hide_index=True)
-        else:
-            st.info("بانتظار إغلاق أول صفقة فعلية لبدء حساب جداول التفصيل.")
