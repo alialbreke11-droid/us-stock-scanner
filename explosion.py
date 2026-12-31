@@ -42,15 +42,57 @@ TOUCH = "سكويز الماكدي ثم انفراج واختراق"
 TOUCH_ATR = 0.10   # تقارب الخطين: المسافة بينهما 0.1 ATR أو أقل
 TOUCH_DAYS = 3     # شموع الضغط التي يخترق السعر قمتها
 CANDIDATES = {LARGE: [RULES[0], TOUCH], SMALL: [RULES[0], CROSS_MA, CROSS_MACD, EARLY, TOUCH]}
-RECORD_START = "2026-12-31"  # السجل الورقي للكبيرة: الدخول من هذا التاريخ
+RECORD_START = "2026-12-31"  # السجلات الورقية: الدخول من هذا التاريخ
 
 
 # ---------- الحسابات ----------
+def macd_signals(h, c, atr):
+    """(تقاطع صاعد، سكويز الآن، سكويز ثم انفراج واختراق) لأي فريم."""
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    line = macd.ewm(span=9, adjust=False).mean()
+    cross = (macd > line) & (macd.shift() <= line.shift())
+    gap = (macd - line) / atr
+    positive = (gap.rolling(5).min() > 0) & (macd > 0)            # إيجابي بلا انقطاع وفوق الصفر
+    was_wide = gap.rolling(10).max() >= 2 * TOUCH_ATR              # كان الانفراج واضحاً قبل الضغط
+    tight = positive & was_wide & (gap <= TOUCH_ATR)
+    pressed = tight.astype(int).shift().rolling(TOUCH_DAYS).max() == 1
+    return cross, tight, pressed & positive & (gap > gap.shift()) & (c > h.shift().rolling(TOUCH_DAYS).max())
+
+
+def true_range(h, lo, prev):
+    return pd.concat([h - lo, (h - prev).abs(), (lo - prev).abs()], axis=1).max(axis=1)
+
+
+def four_hours(d):
+    """شموع 4 ساعات من الساعة: كل 4 ساعات من بداية الجلسة، أي شمعتان في اليوم."""
+    day = d.index.normalize()
+    slot = d.groupby(day).cumcount().to_numpy() // 4
+    out = d.assign(time=d.index, day=day, slot=slot).groupby(["day", "slot"]).agg(
+        time=("time", "first"), Open=("Open", "first"), High=("High", "max"), Low=("Low", "min"),
+        Close=("Close", "last"), Volume=("Volume", "sum")).reset_index()
+    return out.set_index("time")
+
+
+def features_4h(b):
+    """ما تحتاجه قاعدة السكويز وقاعدتا المقارنة على 4 ساعات."""
+    h, lo, c, v = (b[k].astype(float) for k in ("High", "Low", "Close", "Volume"))
+    f = pd.DataFrame(index=b.index)
+    f["atr"] = true_range(h, lo, c.shift()).rolling(20).mean()
+    _, f["tight"], f["touch_x"] = macd_signals(h, c, f["atr"])
+    # حجم الشمعة يقارن بنفس وقتها من الأيام السابقة، لأن أول الجلسة أعلى حجماً دائماً
+    usual = v.groupby(b["slot"]).transform(lambda x: x.shift().rolling(25).mean())
+    f["break"] = (c > h.shift().rolling(20).max()) & (v >= VOL_BREAK * usual)
+    f["liquid"] = (c * v).rolling(40).sum() / 20 >= MIN_DOLLARS
+    f["valid"] = f["atr"].gt(0) & usual.notna() & (np.arange(len(b)) >= 60)
+    f["before"] = np.nan  # لا درجة على 4 ساعات
+    return f
+
+
 def features(d, spy_close):
     """جدول يومي بالنقاط والدرجة ومستويات السهم."""
     o, h, lo, c, v = (d[k].astype(float) for k in ("Open", "High", "Low", "Close", "Volume"))
     prev = c.shift()
-    atr = pd.concat([h - lo, (h - prev).abs(), (lo - prev).abs()], axis=1).max(axis=1).rolling(20).mean()
+    atr = true_range(h, lo, prev).rolling(20).mean()
     sma50, vol50 = c.rolling(50).mean(), v.rolling(50).mean()
 
     width = 4 * c.rolling(20).std() / c.rolling(20).mean()
@@ -89,16 +131,8 @@ def features(d, spy_close):
     f["before"] = f["score"].where(f["valid"]).shift().rolling(3, min_periods=1).max()
     # إشارات الصغيرة: لحظة التجاوز فقط
     ema = c.ewm(span=EMA, adjust=False).mean()
-    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
-    line = macd.ewm(span=9, adjust=False).mean()
     f["ma_x"] = (c > ema) & (prev <= ema.shift())
-    f["macd_x"] = (macd > line) & (macd.shift() <= line.shift())
-    gap = (macd - line) / atr
-    positive = (gap.rolling(5).min() > 0) & (macd > 0)            # إيجابي بلا انقطاع وفوق الصفر
-    was_wide = gap.rolling(10).max() >= 2 * TOUCH_ATR              # كان الانفراج واضحاً قبل الضغط
-    f["tight"] = positive & was_wide & (gap <= TOUCH_ATR)
-    pressed = f["tight"].astype(int).shift().rolling(TOUCH_DAYS).max() == 1
-    f["touch_x"] = pressed & positive & (gap > gap.shift()) & (c > h.shift().rolling(TOUCH_DAYS).max())
+    f["macd_x"], f["tight"], f["touch_x"] = macd_signals(h, c, atr)
     f["early"] = (f["score"] >= READY) & (f["score"].shift() < READY)
     # نتيجة الأيام التالية، للاختبار فقط ولا تدخل في الدرجة
     entry = o.shift(-1)
@@ -162,15 +196,15 @@ def simulate(symbol, d, f, rule, cost_pct, keep_open=False):
     return out
 
 
-def paper(bars, feats):
-    """السجل الورقي للكبيرة وإشارات آخر جلسة. يحسب من الأسعار فلا يضيع."""
+def paper(bars, feats, rule=RULES[0], cost_pct=COST[LARGE]):
+    """السجل الورقي وإشارات آخر جلسة. يحسب من الأسعار فلا يضيع."""
     last = max(d.index[-1] for d in bars.values())
     trades, new = [], []
     for s, f in feats.items():
-        found = simulate(s, bars[s], f, RULES[0], COST[LARGE], keep_open=True)
+        found = simulate(s, bars[s], f, rule, cost_pct, keep_open=True)
         trades += [t for t in found if t["entry_date"] >= pd.Timestamp(RECORD_START)]
         busy = any(t["why"] == "مفتوحة" for t in found)
-        if f.index[-1] == last and signals(f, RULES[0])[-1] and not busy:
+        if f.index[-1] == last and signals(f, rule)[-1] and not busy:
             price, atr = float(bars[s]["Close"].iat[-1]), float(f["atr"].iat[-1])
             new.append({"symbol": s, "date": last, "price": price, "score": int(f["before"].iat[-1]),
                         "stop": price - STOP_ATR * atr, "target": price + MOVE_ATR * atr,
@@ -236,8 +270,8 @@ def rule_table(bars, feats, cost_pct, risk_pct, candidates):
         means[rule] = t.r.mean()
         rows.append({"القاعدة": rule, "الصفقات": len(t), "نسبة النجاح": f"{(t.r > 0).mean() * 100:.0f}%",
                      "متوسط R": f"{t.r.mean():+.2f}",
-                     "بدون أفضل 5": f"{t.r.sort_values().iloc[:-5].mean():+.2f}" if len(t) > 5 else "-",
                      "النصف الأول": f"{first:+.2f}", "النصف الثاني": f"{second:+.2f}",
+                     "بدون أفضل 5": f"{t.r.sort_values().iloc[:-5].mean():+.2f}" if len(t) > 5 else "-",
                      "معامل الربح": f"{gains / losses:.2f}" if losses else "-",
                      "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%"})
         if rule in candidates:
@@ -253,6 +287,20 @@ def rule_table(bars, feats, cost_pct, risk_pct, candidates):
 # ---------- الشاشة ----------
 def parse(text):
     return [s.strip().upper() for s in text.replace("،", ",").replace("\n", ",").split(",") if s.strip()]
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_4h(symbols: tuple) -> dict:
+    now = pd.Timestamp.now(tz="America/New_York")
+    out = {}
+    for s, d in sw._download(symbols, "1h", "730d").items():
+        tz = "America/New_York"
+        d.index = (d.index.tz_localize(tz) if d.index.tz is None else d.index.tz_convert(tz)).tz_localize(None)
+        if now.hour < 16:  # الجلسات المكتملة فقط
+            d = d[d.index.normalize() < now.tz_localize(None).normalize()]
+        if len(d) >= 700:
+            out[s] = four_hours(d)
+    return out
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -314,10 +362,10 @@ def card(r):
                        use_container_width=True)
 
 
-def show_paper(bars, feats):
-    st.subheader("📒 السجل الورقي للكبيرة")
-    last, trades, new = paper(bars, feats)
-    st.caption(f"قاعدة «{RULES[0]}» بلا أي تعديل، من {RECORD_START}. لا مال حقيقي قبل 30 صفقة مغلقة على الأقل.")
+def show_paper(title, bars, feats, rule, cost_pct, note):
+    st.subheader(title)
+    last, trades, new = paper(bars, feats, rule, cost_pct)
+    st.caption(f"قاعدة «{rule}» بلا أي تعديل، من {RECORD_START}. {note}")
     for s in new:
         st.markdown(f"🚀 **{s['symbol']}** دخول ورقي بالافتتاح القادم | الإغلاق {s['price']:.2f} | "
                     f"الوقف ≈ {s['stop']:.2f} | الهدف ≈ {s['target']:.2f} | تلغى إذا افتتح فوق {s['limit']:.2f}")
@@ -387,9 +435,15 @@ def show(risk_pct):
                                 "الماكدي": "انفراج" if r["touch_x"] else "سكويز" if r["tight"] else "-"} for r in shown]),
                  use_container_width=True, hide_index=True)
 
-    big = [s for s in large_symbols() if s in feats]  # القائمة الثابتة نفسها التي يستخدمها التنبيه
-    if big:
-        show_paper({s: bars[s] for s in big}, {s: feats[s] for s in big})
+    # القوائم الثابتة، حتى لا يغير تعديل القائمة من الشاشة ما في السجل
+    for title, names, rule, cost_pct, note in [
+            ("📒 السجل الورقي للكبيرة", large_symbols(), RULES[0], COST[LARGE],
+             "لا مال حقيقي قبل 30 صفقة مغلقة على الأقل."),
+            ("📒 السجل الصامت للصغيرة", parse(SMALL_CAPS), CROSS_MA, COST[SMALL],
+             "فشلت في شرط النصفين، فهي للمراقبة فقط وبلا تنبيه. المراجعة بعد 30 صفقة مغلقة.")]:
+        have = [s for s in names if s in feats]
+        if have:
+            show_paper(title, {s: bars[s] for s in have}, {s: feats[s] for s in have}, rule, cost_pct, note)
 
     st.subheader("🧪 هل تنجح الدرجة؟")
     if st.button("🧪 اختبر الدرجة على 5 سنوات", use_container_width=True):
@@ -421,3 +475,30 @@ def show(risk_pct):
                    "الدرجة مفيدة للشراء فقط إذا زاد الصاعد بوضوح أكثر من الهابط.")
         st.caption("القوائم اختيرت اليوم وفيها أسهم مشهورة بانفجاراتها، والأسهم المشطوبة غائبة، "
                    "لذلك النتائج أعلى من الواقع، خصوصاً الصغيرة.")
+
+    st.subheader("🧪 السكويز على 4 ساعات (الصغيرة)")
+    if st.button("🧪 اختبر السكويز على 4 ساعات", use_container_width=True):
+        with st.spinner("جاري تحميل نحو سنتين من بيانات الساعة..."):
+            bars4 = load_4h(tuple(sorted(parse(SMALL_CAPS))))
+            feats4 = {s: features_4h(b) for s, b in bars4.items()}
+            feats4 = {s: f for s, f in feats4.items() if f["valid"].any()}
+            if feats4:
+                table, checks, trades = rule_table(bars4, feats4, COST[SMALL], risk_pct, [TOUCH])
+                days = [d for b in bars4.values() for d in (b.index[0], b.index[-1])]
+                st.session_state["squeeze_4h"] = (table, checks, trades, min(days), max(days), len(feats4))
+            else:
+                st.error("تعذر تحميل بيانات الساعة من yfinance، حاول بعد قليل.")
+    if "squeeze_4h" in st.session_state:
+        table, checks, trades, start, end, count = st.session_state["squeeze_4h"]
+        st.caption(f"{count} سهماً من {start:%Y-%m-%d} إلى {end:%Y-%m-%d}. نفس الوقف والهدف بـATR، وأقصى مدة {HOLD} "
+                   f"شموع (نحو {HOLD // 2} جلسات). التكلفة {COST[SMALL]}% لكل طرف.")
+        st.dataframe(table, use_container_width=True, hide_index=True)
+        if not checks:
+            st.write("لا توجد صفقات سكويز.")
+        for rule, items in checks.items():
+            failed = [name for name, ok in items if not ok]
+            st.markdown(f"**{'❌' if failed else '✅'} {rule}**")
+            st.write("لم تجتز: " + "، ".join(failed) if failed else "اجتازت الشروط الخمسة")
+        if len(trades):
+            st.download_button("⬇️ صفقات 4 ساعات", trades.to_csv(index=False).encode("utf-8-sig"),
+                               "squeeze_4h.csv", "text/csv", use_container_width=True, key="dl-4h")
