@@ -78,7 +78,7 @@ def send_telegram(text_html):
             url,
             json={
                 "chat_id": TG_CHAT,
-                "text": text_html,
+                "text": "📺 <b>شاشة: موجة الذيب</b>\n" + text_html,
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },
