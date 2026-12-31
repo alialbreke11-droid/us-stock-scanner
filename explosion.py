@@ -32,7 +32,12 @@ COST = {LARGE: 0.05, SMALL: 0.25}  # عمولة + انزلاق لكل طرف %
 PARTS = {  # الاسم: أقصى نقاط
     "انضغاط": 2, "قيعان صاعدة": 1, "قرب المقاومة": 1, "سحب سيولة": 1, "جفاف الحجم": 1,
     "حجم شرائي": 1, "اتجاه صاعد": 1, "أقوى من SPY": 1, "السوق صاعد": 1}
-RULES = ["درجة 7+ ثم اختراق", "اختراق بدون شرط الدرجة", "دخول عشوائي"]
+RULES = ["درجة 7+ ثم اختراق", "اختراق بدون شرط الدرجة", "دخول عشوائي"]  # الأولى ناجحة للكبيرة فلا تعدل
+BASE = RULES[1:]          # للمقارنة فقط
+EMA = 20                  # المتوسط الأسي للصغيرة
+EARLY, CROSS_MA, CROSS_MACD = "وصول 7+ بدون انتظار", f"درجة 7+ ثم تجاوز متوسط {EMA}", "درجة 7+ ثم تقاطع الماكدي"
+CANDIDATES = {LARGE: [RULES[0]], SMALL: [RULES[0], CROSS_MA, CROSS_MACD, EARLY]}
+RECORD_START = "2026-12-31"  # السجل الورقي للكبيرة: الدخول من هذا التاريخ
 
 
 # ---------- الحسابات ----------
@@ -77,6 +82,13 @@ def features(d, spy_close):
     f["vol_x"] = v / vol50.shift()
     f["break"] = (c > top.shift()) & (f["vol_x"] >= VOL_BREAK)
     f["before"] = f["score"].where(f["valid"]).shift().rolling(3, min_periods=1).max()
+    # إشارات الصغيرة: لحظة التجاوز فقط
+    ema = c.ewm(span=EMA, adjust=False).mean()
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    line = macd.ewm(span=9, adjust=False).mean()
+    f["ma_x"] = (c > ema) & (prev <= ema.shift())
+    f["macd_x"] = (macd > line) & (macd.shift() <= line.shift())
+    f["early"] = (f["score"] >= READY) & (f["score"].shift() < READY)
     # نتيجة الأيام التالية، للاختبار فقط ولا تدخل في الدرجة
     entry = o.shift(-1)
     f["up"] = h[::-1].rolling(HOLD).max()[::-1].shift(-1) >= entry + MOVE_ATR * atr
@@ -89,12 +101,16 @@ def signals(f, rule):
     ok = f["valid"] & f["liquid"]
     if rule == RULES[0]:
         return (ok & f["break"] & (f["before"] >= READY)).to_numpy()
+    if rule in (CROSS_MA, CROSS_MACD):  # الدرجة وصلت 7 خلال آخر 3 أيام قبل التجاوز
+        return (ok & f["ma_x" if rule == CROSS_MA else "macd_x"] & (f["before"] >= READY)).to_numpy()
+    if rule == EARLY:
+        return (ok & f["early"]).to_numpy()
     if rule == RULES[1]:
         return (ok & f["break"]).to_numpy()
     return (ok & (np.arange(len(f)) % HOLD == 0)).to_numpy()
 
 
-def simulate(symbol, d, f, rule, cost_pct):
+def simulate(symbol, d, f, rule, cost_pct, keep_open=False):
     """دخول بافتتاح اليوم التالي. إذا لمس الوقف والهدف في يوم واحد يحسب الوقف."""
     o, h, lo, c = (d[k].to_numpy(float) for k in ("Open", "High", "Low", "Close"))
     atr, sig, before = f["atr"].to_numpy(), signals(f, rule), f["before"].to_numpy()
@@ -119,14 +135,47 @@ def simulate(symbol, d, f, rule, cost_pct):
                 exit_p, why = c[x], "انتهاء المدة"
             if exit_p is not None:
                 break
-        if exit_p is None:  # الصفقة لم تنته بعد
-            break
+        if exit_p is None:  # الصفقة لم تنته بعد: لا تدخل الاختبار، وتظهر في السجل بآخر سعر
+            if not keep_open:
+                break
+            exit_p, why = c[-1], "مفتوحة"
         cost = (entry + exit_p) * cost_pct / 100
         out.append({"symbol": symbol, "signal": d.index[i], "entry_date": d.index[e], "exit_date": d.index[x],
-                    "entry": entry, "stop": stop, "exit": exit_p, "why": why, "score": before[i],
+                    "entry": entry, "stop": stop, "target": target, "days": x - e + 1, "exit": exit_p, "why": why, "score": before[i],
                     "rank": before[i], "r": (exit_p - entry - cost) / (entry - stop)})
+        if why == "مفتوحة":
+            break
         i = x
     return out
+
+
+def paper(bars, feats):
+    """السجل الورقي للكبيرة وإشارات آخر جلسة. يحسب من الأسعار فلا يضيع."""
+    last = max(d.index[-1] for d in bars.values())
+    trades, new = [], []
+    for s, f in feats.items():
+        found = simulate(s, bars[s], f, RULES[0], COST[LARGE], keep_open=True)
+        trades += [t for t in found if t["entry_date"] >= pd.Timestamp(RECORD_START)]
+        busy = any(t["why"] == "مفتوحة" for t in found)
+        if f.index[-1] == last and signals(f, RULES[0])[-1] and not busy:
+            price, atr = float(bars[s]["Close"].iat[-1]), float(f["atr"].iat[-1])
+            new.append({"symbol": s, "date": last, "price": price, "score": int(f["before"].iat[-1]),
+                        "stop": price - STOP_ATR * atr, "target": price + MOVE_ATR * atr,
+                        "limit": price + CHASE_ATR * atr})
+    return last, sorted(trades, key=lambda t: t["entry_date"], reverse=True), new
+
+
+def large_symbols():
+    return [s for s in sw.symbol_list() if s not in ("SPY", "QQQ")]
+
+
+def paper_now():
+    """للتنبيهات: تحميل الكبيرة وحساب السجل."""
+    bars = load(tuple(large_symbols()) + ("SPY",))
+    spy = bars.pop("SPY", None)
+    if spy is None or not bars:
+        raise SystemExit("الانفجار: تعذر تحميل البيانات")
+    return paper(bars, {s: features(d, spy["Close"]) for s, d in bars.items()})
 
 
 # ---------- الاختبار ----------
@@ -156,13 +205,13 @@ def score_table(feats):
     return pd.DataFrame(rows), parts
 
 
-def rule_table(bars, feats, cost_pct, risk_pct):
+def rule_table(bars, feats, cost_pct, risk_pct, candidates):
     days = pd.DatetimeIndex(sorted(set().union(*[set(f.index[f["valid"]]) for f in feats.values()])))
     if len(days) < 2:
-        return pd.DataFrame(), [], pd.DataFrame()
+        return pd.DataFrame(), {}, pd.DataFrame()
     closes = pd.DataFrame({s: bars[s]["Close"] for s in feats}).reindex(days).ffill()
-    middle, rows, means, checks, kept = days[len(days) // 2], [], {}, [], pd.DataFrame()
-    for rule in RULES:
+    middle, rows, means, checks, kept = days[len(days) // 2], [], {}, {}, []
+    for rule in [*candidates, *BASE]:
         trades = [t for s, f in feats.items() for t in simulate(s, bars[s], f, rule, cost_pct)]
         if not trades:
             continue
@@ -178,14 +227,14 @@ def rule_table(bars, feats, cost_pct, risk_pct):
                      "النصف الأول": f"{first:+.2f}", "النصف الثاني": f"{second:+.2f}",
                      "معامل الربح": f"{gains / losses:.2f}" if losses else "-",
                      "العائد سنوياً": f"{yearly:+.1f}%", "أقصى تراجع": f"{dd:.1f}%"})
-        if rule == RULES[0]:
-            kept = t
-            checks = [("50 صفقة على الأقل", len(t) >= 50), ("متوسط R بعد التكلفة +0.15", t.r.mean() >= 0.15),
-                      ("النصفان موجبان", bool(first > 0 and second > 0)), ("تراجع المحفظة 10% أو أقل", dd <= 10)]
-    if checks:
-        others = [means[r] for r in RULES[1:] if r in means]
-        checks.append(("أفضل من الاختراق العادي ومن العشوائي", bool(others) and means[RULES[0]] > max(others)))
-    return pd.DataFrame(rows), checks, kept
+        if rule in candidates:
+            kept.append(t.assign(rule=rule))
+            checks[rule] = [("50 صفقة على الأقل", len(t) >= 50), ("متوسط R بعد التكلفة +0.15", t.r.mean() >= 0.15),
+                            ("النصفان موجبان", bool(first > 0 and second > 0)), ("تراجع المحفظة 10% أو أقل", dd <= 10)]
+    others = [means[b] for b in BASE if b in means]
+    for rule in checks:
+        checks[rule].append(("أفضل من الاختراق العادي ومن العشوائي", bool(others) and means[rule] > max(others)))
+    return pd.DataFrame(rows), checks, pd.concat(kept) if kept else pd.DataFrame()
 
 
 # ---------- الشاشة ----------
@@ -236,12 +285,38 @@ def card(r):
         st.markdown(f"مسافة الوقف في الاختبار: {STOP_ATR * r['atr']:.2f} ({STOP_ATR * r['atr'] / r['price'] * 100:.1f}%)")
         st.markdown("✅ " + ("، ".join(r["yes"]) or "لا شيء"))
         st.markdown("▫️ ناقص: " + ("، ".join(r["no"]) or "لا شيء"))
+        if r["group"] != LARGE:
+            st.markdown("🧪 للمراقبة فقط، قاعدة الصغيرة لم تنجح بعد")
+        elif r["state"] == "🟡 استعداد":
+            st.markdown("⏳ انتظر الاختراق. الاستعداد وحده لم يفد في الكبيرة")
         if not r["liquid"]:
             st.markdown("⚠️ سيولة ضعيفة، والاختبار يستبعده")
         st.markdown(m.earnings_note(r["symbol"])[1])
         st.link_button("فتح في TradingView",
                        f"https://www.tradingview.com/chart/?symbol={app.TV_CODES.get(r['symbol'], r['symbol'])}&interval=D",
                        use_container_width=True)
+
+
+def show_paper(bars, feats):
+    st.subheader("📒 السجل الورقي للكبيرة")
+    last, trades, new = paper(bars, feats)
+    st.caption(f"قاعدة «{RULES[0]}» بلا أي تعديل، من {RECORD_START}. لا مال حقيقي قبل 30 صفقة مغلقة على الأقل.")
+    for s in new:
+        st.markdown(f"🚀 **{s['symbol']}** دخول ورقي بالافتتاح القادم | الإغلاق {s['price']:.2f} | "
+                    f"الوقف ≈ {s['stop']:.2f} | الهدف ≈ {s['target']:.2f} | تلغى إذا افتتح فوق {s['limit']:.2f}")
+    closed = [t for t in trades if t["why"] != "مفتوحة"]
+    a, b, c = st.columns(3)
+    a.metric("مفتوحة / مغلقة", f"{len(trades) - len(closed)} / {len(closed)}")
+    b.metric("نسبة النجاح", f"{np.mean([t['r'] > 0 for t in closed]) * 100:.0f}%" if closed else "-")
+    c.metric("متوسط R", f"{np.mean([t['r'] for t in closed]):+.2f}" if closed else "-")
+    if trades:
+        st.dataframe(pd.DataFrame([{
+            "الرمز": t["symbol"], "الحالة": t["why"], "R": f"{t['r']:+.2f}", "الدخول": f"{t['entry']:.2f}",
+            "الوقف": f"{t['stop']:.2f}", "الهدف": f"{t['target']:.2f}", "الآن / الخروج": f"{t['exit']:.2f}",
+            "جلسة": f"{t['days']}/{HOLD}", "تاريخ الدخول": f"{t['entry_date']:%Y-%m-%d}"} for t in trades]),
+            use_container_width=True, hide_index=True)
+    elif not new:
+        st.write("لا توجد صفقات بعد.")
 
 
 def show(risk_pct):
@@ -254,7 +329,7 @@ def show(risk_pct):
     if mine:
         st.caption("قائمتك محفوظة في رابط الصفحة. احفظ الرابط في المفضلة حتى لا تضيع.")
     with st.expander("تعديل القوائم"):
-        large = parse(st.text_area("الكبيرة", ",".join(s for s in sw.symbol_list() if s not in ("SPY", "QQQ")), height=150))
+        large = parse(st.text_area("الكبيرة", ",".join(large_symbols()), height=150))
         small = parse(st.text_area("الصغيرة", SMALL_CAPS, height=150))
     if st.button("💥 احسب الدرجات", type="primary", use_container_width=True):
         st.session_state["boom_on"] = True
@@ -294,6 +369,10 @@ def show(risk_pct):
                                 "السعر": f"{r['price']:.2f}", "المقاومة": f"{r['top']:.2f}"} for r in shown]),
                  use_container_width=True, hide_index=True)
 
+    big = [s for s in large_symbols() if s in feats]  # القائمة الثابتة نفسها التي يستخدمها التنبيه
+    if big:
+        show_paper({s: bars[s] for s in big}, {s: feats[s] for s in big})
+
     st.subheader("🧪 هل تنجح الدرجة؟")
     if st.button("🧪 اختبر الدرجة على 5 سنوات", use_container_width=True):
         with st.spinner("جاري الاختبار..."):
@@ -301,23 +380,25 @@ def show(risk_pct):
             for g in (SMALL, LARGE):  # قائمتي لا تدخل: اختيرت بتوقعك وتحيز النتيجة
                 part = {s: f for s, f in feats.items() if groups[s] == g}
                 if part:
-                    result[g] = (*score_table(part), *rule_table(bars, part, COST[g], risk_pct))
-            st.session_state["boom_bt"] = result
-    for g, (scores, parts, rules, checks, trades) in st.session_state.get("boom_bt", {}).items():
-        passed = bool(checks) and all(ok for _, ok in checks)
+                    result[g] = (*score_table(part), *rule_table(bars, part, COST[g], risk_pct, CANDIDATES[g]))
+            st.session_state["boom_bt2"] = result
+    for g, (scores, parts, rules, checks, trades) in st.session_state.get("boom_bt2", {}).items():
+        passed = any(all(ok for _, ok in items) for items in checks.values())
         st.markdown(f"### {'✅' if passed else '❌'} الأسهم ال{g}")
         st.caption(f"الانفجار = حركة {MOVE_ATR:g} أضعاف ATR خلال {HOLD} جلسات. التكلفة {COST[g]}% لكل طرف.")
         st.dataframe(scores, use_container_width=True, hide_index=True)
         st.dataframe(rules, use_container_width=True, hide_index=True)
-        for name, ok in checks:
-            st.write(f"{'✅' if ok else '❌'} {name}")
+        for rule, items in checks.items():
+            st.markdown(f"**{'✅' if all(ok for _, ok in items) else '❌'} {rule}**")
+            failed = [name for name, ok in items if not ok]
+            st.write("اجتازت الشروط الخمسة" if not failed else "لم تجتز: " + "، ".join(failed))
         with st.expander(f"أي العلامات مفيد؟ ({g})"):
             st.dataframe(parts, use_container_width=True, hide_index=True)
         if len(trades):
             st.download_button(f"⬇️ صفقات {g}", trades.to_csv(index=False).encode("utf-8-sig"),
                                f"explosion_{'small' if g == SMALL else 'large'}.csv", "text/csv",
                                use_container_width=True, key=f"dl-{g}")
-    if "boom_bt" in st.session_state:
+    if "boom_bt2" in st.session_state:
         st.caption("كيف تقرأ جدول الدرجات: ارتفاع الصاعد والهابط معاً يعني حركة قادمة بلا اتجاه. "
                    "الدرجة مفيدة للشراء فقط إذا زاد الصاعد بوضوح أكثر من الهابط.")
         st.caption("القوائم اختيرت اليوم وفيها أسهم مشهورة بانفجاراتها، والأسهم المشطوبة غائبة، "
