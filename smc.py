@@ -663,9 +663,8 @@ def show_log(trades, events):
         st.dataframe(events, use_container_width=True, hide_index=True)
 
 
-def main():
-    st.set_page_config(page_title="SMC", page_icon="🧠", layout="wide")
-    st.markdown("<style>.block-container{direction:rtl;text-align:right}</style>", unsafe_allow_html=True)
+def body():
+    """محتوى الشاشة. يستدعيه swing_test.py أيضاً حتى تعمل على الرابط نفسه."""
     st.title("🧠 SMC")
     with st.sidebar:
         capital = st.number_input("رأس المال ($)", min_value=100.0, value=10_000.0, step=500.0)
@@ -683,6 +682,12 @@ def main():
         show_open(trades, capital, risk_pct)
     else:
         show_log(trades, events)
+
+
+def main():
+    st.set_page_config(page_title="SMC", page_icon="🧠", layout="wide")
+    st.markdown("<style>.block-container{direction:rtl;text-align:right}</style>", unsafe_allow_html=True)
+    body()
 
 
 if __name__ == "__main__":
